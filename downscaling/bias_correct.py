@@ -423,30 +423,64 @@ def seasonal_precip_eqm(
     -------
     (n,) corrected precip, NaN preserved where target_pred is NaN.
     """
-    target_pred = np.asarray(target_pred, dtype=float)
-    target_doy  = np.asarray(target_doy)
-    donor_obs   = np.asarray(donor_obs, dtype=float)
-    donor_pred  = np.asarray(donor_pred, dtype=float)
-    donor_doy   = np.asarray(donor_doy)
+    transfers = fit_seasonal_precip_transfers(
+        donor_obs, donor_pred, donor_doy,
+        window_days=window_days, step_days=step_days, min_wet=min_wet,
+        n_quantiles=n_quantiles, wet_threshold=wet_threshold,
+    )
+    return apply_seasonal_precip_transfers(target_pred, target_doy, transfers)
+
+
+def fit_seasonal_precip_transfers(
+    donor_obs: np.ndarray,
+    donor_pred: np.ndarray,
+    donor_doy: np.ndarray,
+    window_days: int = 45,
+    step_days: int = 30,
+    min_wet: int = 30,
+    n_quantiles: int = 200,
+    wet_threshold: float = 0.1,
+) -> dict[int, EQMTransfer]:
+    """
+    The fitting half of seasonal_precip_eqm: one EQMTransfer per DOY centre.
+
+    Depends only on the donor pool, so a caller correcting many targets
+    against the same donors (every Delos point, every station in a CV fold)
+    fits once and calls apply_seasonal_precip_transfers per target.
+    """
+    donor_obs  = np.asarray(donor_obs, dtype=float)
+    donor_pred = np.asarray(donor_pred, dtype=float)
+    donor_doy  = np.asarray(donor_doy)
 
     # Fallback transfer from the full-season donor pool (used for sparse windows)
     full_transfer = fit_eqm(donor_obs, donor_pred, n_quantiles=n_quantiles,
                             is_precip=True, wet_threshold=wet_threshold)
 
-    centres = np.arange(1, 367, step_days)
-    # Precompute one transfer per centre
     centre_transfers = {}
     donor_wet = donor_obs > wet_threshold
-    for c in centres:
+    for c in np.arange(1, 367, step_days):
         in_win = _circular_doy_dist(donor_doy, int(c)) <= window_days
         if int((in_win & donor_wet).sum()) >= min_wet:
-            centre_transfers[c] = fit_eqm(
+            centre_transfers[int(c)] = fit_eqm(
                 donor_obs[in_win], donor_pred[in_win],
                 n_quantiles=n_quantiles, is_precip=True,
                 wet_threshold=wet_threshold,
             )
         else:
-            centre_transfers[c] = full_transfer
+            centre_transfers[int(c)] = full_transfer
+    return centre_transfers
+
+
+def apply_seasonal_precip_transfers(
+    target_pred: np.ndarray,
+    target_doy: np.ndarray,
+    transfers: dict[int, EQMTransfer],
+) -> np.ndarray:
+    """The applying half of seasonal_precip_eqm (nearest DOY centre per day)."""
+    target_pred = np.asarray(target_pred, dtype=float)
+    target_doy  = np.asarray(target_doy)
+    centres = np.array(sorted(transfers))
+    centre_transfers = transfers
 
     # Assign each target day to the nearest centre and apply that transfer
     result = np.full_like(target_pred, np.nan)
@@ -474,6 +508,7 @@ def blended_precip_eqm(
     min_wet: int = 30,
     n_quantiles: int = 200,
     wet_threshold: float = 0.1,
+    transfers: dict[int, EQMTransfer] | None = None,
 ) -> np.ndarray:
     """
     Final precipitation estimate that fixes both totals/extremes AND monthly R².
@@ -502,17 +537,26 @@ def blended_precip_eqm(
     donor_cerra  : (m,) CERRA precip paired with donor_obs (same rows)
     donor_doy    : (m,) day-of-year for each donor sample
     alpha        : blend weight on the QM-corrected CERRA term (0..1)
+    transfers    : optional output of fit_seasonal_precip_transfers for these
+                   donors; when given, the donor arrays and fitting parameters
+                   are not used (pass None for the donors).
+
+    Pass target_cerra and donor_cerra in the same units as donor_obs (mm).
+    In-range mapping is unit-free, but values beyond the donor range get the
+    mean-delta (obs_mean − cerra_mean) added, which is only meaningful when
+    both are in mm.
 
     Returns
     -------
     (n,) non-negative blended precip; NaN where target_cerra is NaN.
     """
-    qm_cerra = seasonal_precip_eqm(
-        target_cerra, target_doy,
-        donor_obs, donor_cerra, donor_doy,
-        window_days=window_days, step_days=step_days,
-        min_wet=min_wet, n_quantiles=n_quantiles, wet_threshold=wet_threshold,
-    )
+    if transfers is None:
+        transfers = fit_seasonal_precip_transfers(
+            donor_obs, donor_cerra, donor_doy,
+            window_days=window_days, step_days=step_days,
+            min_wet=min_wet, n_quantiles=n_quantiles, wet_threshold=wet_threshold,
+        )
+    qm_cerra = apply_seasonal_precip_transfers(target_cerra, target_doy, transfers)
     src = np.asarray(target_src, dtype=float)
     blended = alpha * qm_cerra + (1.0 - alpha) * src
     return np.clip(blended, 0.0, None)

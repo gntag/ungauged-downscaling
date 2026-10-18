@@ -16,6 +16,7 @@ import io
 import math
 import os
 import struct
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
@@ -34,8 +35,10 @@ from shapely.ops import linemerge, polygonize, unary_union
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 HERE         = os.path.dirname(os.path.abspath(__file__))
-CSV_PATH     = r"G:\Dilos\aurehly_PCs_dilos.csv"
-S2COAST_SHP  = r"G:\S2Coast2023_ShapeFile_vector\S2Coast-2023_Polyline_diss.shp"
+sys.path.insert(0, os.path.dirname(HERE))           # repo root, for downscaling.config
+from downscaling.config import S2COAST_DIR          # noqa: E402  machine path lives in config.py
+
+S2COAST_SHP  = str(S2COAST_DIR / "S2Coast-2023_Polyline_diss.shp")
 OUT_TIF      = os.path.join(HERE, "delos_mapzen_s2coast.tif")
 OUT_PNG      = os.path.join(HERE, "delos_mapzen_s2coast.png")
 

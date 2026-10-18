@@ -48,7 +48,7 @@ import pandas as pd
 import zarr
 from numcodecs import Blosc
 
-from downscaling.bias_correct import blended_precip_eqm
+from downscaling.bias_correct import blended_precip_eqm, fit_seasonal_precip_transfers
 from downscaling.config import (
     GEO_FEATURES,
     MONTHLY_LAPSE_RATES,
@@ -105,7 +105,8 @@ def predict_delos(
                          used as the donor pool for the precipitation EQM
                          correction (precip_best_eqm).  If None, EQM is skipped.
     donor_cerra        : Optional (m,) CERRA precip paired with donor_obs (same
-                         rows) — the QM(CERRA→obs) transfer input.
+                         rows) — the QM(CERRA→obs) transfer input, in mm
+                         (CERRA tp is kg m⁻², i.e. mm, like the observations).
     donor_doy          : Optional (m,) day-of-year for each donor_obs sample.
     """
     model_dir  = Path(model_dir)
@@ -196,7 +197,13 @@ def predict_delos(
                     arr = _clip_variable(var, qtag, arr)
                     data_vars[f"{var}_{qtag}"] = arr
         elif var == "precip":
-            has_zone_models = any(f"precip_occ_zone{k}" in models for k in range(N_ZONES))
+            # train.py builds one pooled precip model.  Zone files are a legacy
+            # layout, used only when no pooled model exists, so a model_dir
+            # holding both can never mix an old zone set into a new run.
+            has_zone_models = (
+                "precip_occ" not in models
+                and any(f"precip_occ_zone{k}" in models for k in range(N_ZONES))
+            )
             if has_zone_models:
                 _predict_precip_zones(X, models, n_times, n_points,
                                       zone_weights_arr, data_vars)
@@ -240,7 +247,7 @@ def _apply_precip_eqm_delos(
     QM(CERRA) supplies day-matched timing + distribution correction; precip_best
     (occ × mean) supplies sub-grid spatial structure.  No-op if EQM is disabled,
     donors / target CERRA are missing, or precip_best is absent.
-    See PR-next-EQM in ai_context/ai_context.md.
+    See AGENTS.md, Part A section A.8.
     """
     if not PRECIP_EQM_ENABLE:
         return
@@ -259,16 +266,21 @@ def _apply_precip_eqm_delos(
     keep = np.isfinite(d_obs) & np.isfinite(d_cerra)
     d_obs, d_cerra, d_doy = d_obs[keep], d_cerra[keep], d_doy[keep]
 
+    # The donors are the same for every point, so fit the seasonal transfers once.
+    transfers = fit_seasonal_precip_transfers(
+        d_obs, d_cerra, d_doy,
+        window_days=PRECIP_EQM_WINDOW_DAYS,
+        step_days=PRECIP_EQM_STEP_DAYS,
+        min_wet=PRECIP_EQM_MIN_WET,
+    )
     n_points = src.shape[1]
     out = np.empty_like(src, dtype="float32")
     for p in range(n_points):
         out[:, p] = blended_precip_eqm(
             target_cerra[:, p], src[:, p], doys,
-            d_obs, d_cerra, d_doy,
+            None, None, None,
             alpha=PRECIP_EQM_BLEND,
-            window_days=PRECIP_EQM_WINDOW_DAYS,
-            step_days=PRECIP_EQM_STEP_DAYS,
-            min_wet=PRECIP_EQM_MIN_WET,
+            transfers=transfers,
         )
     data_vars["precip_best_eqm"] = out
 
@@ -462,7 +474,9 @@ def _write_zarr(
 
     store = zarr.open(str(output_path), mode="w")
 
-    store.create_dataset("time", data=dates.asi8, dtype="int64",
+    # as_unit("ns"): .asi8 returns the index's own resolution, which pandas may
+    # hold as µs; the attribute below promises nanoseconds.
+    store.create_dataset("time", data=dates.as_unit("ns").asi8, dtype="int64",
                          chunks=(min(n_times, _ZARR_CHUNKS[0]),),
                          compressor=_COMPRESSOR)
     store["time"].attrs["units"] = "nanoseconds since 1970-01-01"

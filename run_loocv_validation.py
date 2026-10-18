@@ -7,13 +7,19 @@ Three sequential phases (each is resumable — already-computed outputs are skip
 
   Phase 1  Station dataset preparation
            • Load all station observations for VAL_YEAR_START..VAL_YEAR_END
-           • Extract CERRA values at station locations via nearest-grid-cell lookup
-           • Compute geographic + CERRA-static features at station locations
-           • Cache everything in validation/cache/  (skipped if files already exist)
+             (cached in validation/cache/, rebuilt if it names stations the
+             archive no longer has)
+           • CERRA at stations by nearest grid cell (the baseline) and by cubic
+             interpolation (the training features), plus geographic and
+             CERRA-static features -- all through the shared id-keyed cache in
+             config.CACHE_DIR, the same one the production pipeline uses
+
+  This script predates the station archive.  At ~1,200 stations, full
+  per-station LOOCV (--delos-phase) is impractical; the current evaluation is
+  run_step2_lightgbm_baseline.py (grouped spatial folds).  --env-phase remains
+  useful for the 24-station environment groups.
 
   Phase 2  LOOCV training and prediction
-           • Reuse the cubic-interpolated CERRA station cache from
-             downscaling/cache/cerra_stations.parquet (same as the main pipeline)
            • For each station s: retrain the full pipeline on all other stations,
              then predict at s for the training period.
            • Save per-station daily predictions + observations to validation/loocv/
@@ -41,32 +47,27 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from downscaling.cerra_extract import extract_all, extract_cerra_static
+from downscaling.cache import cerra_at, geo_at
 from downscaling.config import (
-    CERRA_DIR,
     MONTHLY_LAPSE_RATES,
     GEO_FEATURES,
-    STATION_BBOX,
-    STATION_DIR,
+    ELEVATION_OVERRIDES_PATH,
+    STATION_ARCHIVE_DIR,
     VARIABLE_CERRA_FEATURES,
     VARIABLE_GEO_FEATURES,
     DELOS_CSV,
-    YEAR_START,
-    YEAR_END,
 )
-from downscaling.geo_features import compute_geo_features
 from downscaling.similarity import (
     N_ZONES,
     compute_zone_memberships,
     compute_zone_similarity,
 )
-from downscaling.station_ingest import load_stations
+from downscaling.archive_ingest import load_station_observations
 from downscaling.bias_correct import blended_precip_eqm
 from downscaling.config import PRECIP_EQM_BLEND
 from downscaling.train import build_training_df, train_all
 from downscaling.validation_config import (
     CACHE_OVERWRITE,
-    CERRA_PRECIP_MM_FACTOR,
     ENV_LOOCV_OVERWRITE,
     ENVIRONMENT_GROUPS,
     LOOCV_FAST_MODE,
@@ -95,19 +96,13 @@ _CACHE_DIR   = VALIDATION_DIR / "cache"
 _LOOCV_DIR   = VALIDATION_DIR / "loocv"
 _METRICS_DIR = VALIDATION_DIR / "metrics"
 
-# Cache file paths (Phase 1 outputs)
+# Phase 1 observation cache. CERRA and geo features live in the shared,
+# id-keyed cache (config.CACHE_DIR, downscaling/cache.py).
 _F_STATION_OBS     = _CACHE_DIR / "station_obs.parquet"
-_F_CERRA_NEAREST   = _CACHE_DIR / "cerra_stations_nearest.parquet"
-_F_STATION_GEO     = _CACHE_DIR / "station_geo.parquet"
-_F_CERRA_STATIC    = _CACHE_DIR / "station_cerra_static.parquet"
 
 # Environment-specific LOOCV directories (Phase 2/3 env outputs)
 _ENV_LOOCV_BASE  = VALIDATION_DIR / "env_loocv"
 _ENV_METRICS_DIR = VALIDATION_DIR / "env_metrics"
-
-# Production interpolated CERRA cache (built by run_pipeline_cerra_downscaling.py)
-_CERRA_INTERP_CACHE = _HERE / "downscaling" / "cache" / "cerra_stations.parquet"
-
 
 # ===========================================================================
 # Shared helpers
@@ -120,6 +115,39 @@ def _monthly_clim(df: pd.DataFrame, id_col: str) -> pd.DataFrame:
     pivot = tmp.groupby([id_col, "month"])["cerra_tmean"].mean().unstack("month")
     pivot.columns = [f"cerra_tmean_m{int(m):02d}" for m in pivot.columns]
     return pivot.reset_index()
+
+
+def _station_file(directory: Path, station_id: str) -> Path:
+    """
+    Per-station LOOCV parquet path. Canonical ids contain ':' (ecad:000842),
+    which Windows cannot hold in a file name -- NTFS would silently write an
+    alternate data stream on a file named 'loocv_ecad' instead -- so ':' is
+    stored as '__'. _station_id reverses it.
+    """
+    return Path(directory) / f"loocv_{station_id.replace(':', '__')}.parquet"
+
+
+def _station_id(path: Path) -> str:
+    return Path(path).stem[len("loocv_"):].replace("__", ":")
+
+
+def _station_files(directory: Path) -> list[Path]:
+    """
+    The LOOCV files in ``directory`` that belong to current archive stations.
+    Files from before the archive migration (bare GSOD ids) or for stations
+    since merged away are reported and left out, so they are never scored or
+    used as precipitation-EQM donors alongside current ones.
+    """
+    canonical = set(
+        pd.read_csv(STATION_ARCHIVE_DIR / "canonical" / "canonical_stations.csv",
+                    usecols=["canonical_station_id"])["canonical_station_id"]
+    )
+    files = sorted(Path(directory).glob("loocv_*.parquet"))
+    current = [f for f in files if _station_id(f) in canonical]
+    if len(current) < len(files):
+        print(f"   {Path(directory).name}: ignoring {len(files) - len(current)} LOOCV "
+              "files for stations not in the current archive")
+    return current
 
 
 def _precip_point_estimate(df: pd.DataFrame) -> np.ndarray:
@@ -144,59 +172,59 @@ def _precip_point_estimate(df: pd.DataFrame) -> np.ndarray:
 # Phase 1 — Station dataset preparation
 # ===========================================================================
 
-def _extract_cerra_nearest(
-    cerra_dir: Path,
-    locations: pd.DataFrame,
-    year_start: int,
-    year_end: int,
-) -> pd.DataFrame:
+def _load_station_obs() -> pd.DataFrame:
     """
-    Extract CERRA values at station locations using nearest grid cell (no interpolation).
+    Station observations for the validation window, cached in _F_STATION_OBS.
 
-    Delegates to extract_all(nearest_cell=True) to share the LSM cache,
-    circular wind-direction mean, and precipitation date-shift logic with the
-    cubic-interpolation path — eliminating silent divergence risk.
-    Precipitation is returned in the native CERRA unit (metres); convert to mm
-    by multiplying by CERRA_PRECIP_MM_FACTOR in the calling code.
+    The cache is reused only while every station in it still exists in the
+    archive's canonical table: a cache written before the archive migration
+    (bare GSOD ids) or before a regeneration that renamed or merged stations is
+    rebuilt rather than silently scored.
     """
-    n_years = year_end - year_start + 1
-    print(f"   CERRA nearest-index: {len(locations)} station locations, "
-          f"{n_years} years ({year_start}–{year_end})")
-    result = extract_all(cerra_dir, locations, year_start, year_end, nearest_cell=True)
-    print(f"   CERRA nearest-index done: {len(result)} station-days extracted")
-    return result
+    canonical_ids = set(
+        pd.read_csv(STATION_ARCHIVE_DIR / "canonical" / "canonical_stations.csv",
+                    usecols=["canonical_station_id"])["canonical_station_id"]
+    )
+    if _F_STATION_OBS.exists() and not CACHE_OVERWRITE:
+        stations = pd.read_parquet(_F_STATION_OBS)
+        stale = set(stations["station_id"].unique()) - canonical_ids
+        if not stale:
+            print(f"   Phase 1 [1/4]: station observations from cache  ({_F_STATION_OBS.name})")
+            return stations
+        print(f"   Phase 1 [1/4]: cache {_F_STATION_OBS.name} holds {len(stale)} station ids "
+              "unknown to the archive -- rebuilding")
+    print(f"   Phase 1 [1/4]: loading station observations from {STATION_ARCHIVE_DIR}")
+    stations = load_station_observations(
+        STATION_ARCHIVE_DIR, VAL_YEAR_START, VAL_YEAR_END, ELEVATION_OVERRIDES_PATH
+    )
+    stations.to_parquet(_F_STATION_OBS)
+    return stations
 
 
 def phase1_build_dataset() -> tuple[
     pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame
 ]:
     """
-    Load/compute and cache all station-level datasets.
+    Load/compute all station-level datasets.
+
+    CERRA (nearest-cell baseline and cubic-interpolated training features) and
+    geographic features come from the id-keyed cache in config.CACHE_DIR
+    (downscaling/cache.py), shared with the production and Step 2 scripts, so
+    only stations the cache lacks are extracted.
 
     Returns
     -------
-    stations         : GSOD observations (station_id, date, tmean_c, …)
+    stations         : observations (station_id, date, tmean_c, …)
     station_locs     : unique station locations  (id=station_id, lat, lon, elevation_m)
-    cerra_nearest    : nearest-index CERRA values (id, date, cerra_tmean, …)
+    cerra_nearest    : nearest-cell CERRA values (id, date, cerra_tmean, …) -- baseline
     geo_stations     : geographic + CERRA-static features (id, lat, lon, …)
     cerra_interp     : cubic-interpolated CERRA features for LOOCV training
     """
     for d in (_CACHE_DIR, _LOOCV_DIR, _METRICS_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
-    # ── Observations ─────────────────────────────────────────────────────────
-    if _F_STATION_OBS.exists() and not CACHE_OVERWRITE:
-        print(f"   Phase 1 [1/4]: loading station observations from cache  ({_F_STATION_OBS.name})")
-        stations = pd.read_parquet(_F_STATION_OBS)
-        print(f"   -> {len(stations):,} station-days, {stations['station_id'].nunique()} stations, "
-              f"{pd.to_datetime(stations['date']).dt.year.min()}–"
-              f"{pd.to_datetime(stations['date']).dt.year.max()}")
-    else:
-        print(f"   Phase 1 [1/4]: ingesting station observations from {STATION_DIR}")
-        stations = load_stations(STATION_DIR, VAL_YEAR_START, VAL_YEAR_END, **STATION_BBOX)
-        stations.to_parquet(_F_STATION_OBS)
-        print(f"   -> {len(stations):,} station-days from {stations['station_id'].nunique()} stations  "
-              f"(saved to {_F_STATION_OBS.name})")
+    stations = _load_station_obs()
+    print(f"   -> {len(stations):,} station-days, {stations['station_id'].nunique()} stations")
 
     station_locs = (
         stations[["station_id", "lat", "lon", "elevation_m"]]
@@ -205,65 +233,35 @@ def phase1_build_dataset() -> tuple[
         .reset_index(drop=True)
     )
 
-    # ── CERRA nearest-index (baseline) ───────────────────────────────────────
-    if _F_CERRA_NEAREST.exists() and not CACHE_OVERWRITE:
-        print(f"   Phase 1 [2/4]: loading CERRA nearest-index from cache  ({_F_CERRA_NEAREST.name})")
-        cerra_nearest = pd.read_parquet(_F_CERRA_NEAREST)
-        print(f"   -> {len(cerra_nearest):,} rows, {cerra_nearest['id'].nunique()} stations")
-    else:
-        print(f"   Phase 1 [2/4]: extracting CERRA nearest-index at {len(station_locs)} station locations")
-        t0 = time.time()
-        cerra_nearest = _extract_cerra_nearest(
-            CERRA_DIR, station_locs, VAL_YEAR_START, VAL_YEAR_END
-        )
-        cerra_nearest.to_parquet(_F_CERRA_NEAREST)
-        print(f"   -> {len(cerra_nearest):,} rows saved to {_F_CERRA_NEAREST.name}  "
-              f"({time.time()-t0:.0f}s)")
-
-    # ── Geographic features ──────────────────────────────────────────────────
-    if _F_STATION_GEO.exists() and _F_CERRA_STATIC.exists() and not CACHE_OVERWRITE:
-        print(f"   Phase 1 [3/4]: loading geographic + CERRA-static features from cache")
-        geo_base    = pd.read_parquet(_F_STATION_GEO)
-        cerra_static = pd.read_parquet(_F_CERRA_STATIC)
-        print(f"   -> {len(geo_base)} stations ({geo_base.shape[1]-1} geo cols, "
-              f"{cerra_static.shape[1]-1} CERRA-static cols)")
-    else:
-        print(f"   Phase 1 [3/4]: computing geographic and CERRA-static features "
-              f"at {len(station_locs)} station locations")
-        t0 = time.time()
-        print("   ... running compute_geo_features (DEM, coast distance, northness, …)")
-        geo_base    = compute_geo_features(station_locs)
-        print("   ... running extract_cerra_static (orography, land-sea mask, …)")
-        cerra_static = extract_cerra_static(CERRA_DIR, station_locs)
-        geo_base.to_parquet(_F_STATION_GEO)
-        cerra_static.to_parquet(_F_CERRA_STATIC)
-        print(f"   -> {geo_base.shape[1]-1} geo cols + {cerra_static.shape[1]-1} CERRA-static cols  "
-              f"({time.time()-t0:.0f}s)")
-
-    geo_stations = geo_base.merge(cerra_static, on="id", how="left")
-
-    # ── Cubic-interpolated CERRA (training features) ─────────────────────────
-    # Reuse the main pipeline cache if it exists; otherwise create it here
-    # using the same YEAR_START/YEAR_END and station locations so LOOCV models
-    # see exactly the same feature values as the production models.
-    _MAIN_CACHE = _HERE / "downscaling" / "cache"
-    _MAIN_CACHE.mkdir(parents=True, exist_ok=True)
-    if _CERRA_INTERP_CACHE.exists():
-        print(f"   Phase 1 [4/4]: loading cubic-interpolated CERRA from main pipeline cache  "
-              f"({_CERRA_INTERP_CACHE.name})")
-        cerra_interp = pd.read_parquet(_CERRA_INTERP_CACHE)
-        print(f"   -> {len(cerra_interp):,} rows, {cerra_interp['id'].nunique()} stations")
-    else:
-        print(f"   Phase 1 [4/4]: extracting cubic-interpolated CERRA at station locations "
-              f"({YEAR_START}–{YEAR_END})  — this may take several minutes")
-        t0 = time.time()
-        cerra_interp = extract_all(CERRA_DIR, station_locs, YEAR_START, YEAR_END)
-        cerra_interp.to_parquet(_CERRA_INTERP_CACHE)
-        print(f"   -> {len(cerra_interp):,} rows saved to {_CERRA_INTERP_CACHE.name}  "
-              f"({time.time()-t0:.0f}s)")
+    print("   Phase 1 [2/4]: CERRA nearest-cell baseline")
+    cerra_nearest = cerra_at(station_locs, "stations", VAL_YEAR_START, VAL_YEAR_END,
+                             nearest_cell=True)
+    print("   Phase 1 [3/4]: geographic + CERRA-static features")
+    geo_stations = geo_at(station_locs, "stations")
+    print("   Phase 1 [4/4]: cubic-interpolated CERRA (training features)")
+    cerra_interp = cerra_at(station_locs, "stations")
 
     print(f"\n   Phase 1 complete — datasets ready for {len(station_locs)} stations")
     return stations, station_locs, cerra_nearest, geo_stations, cerra_interp
+
+
+def _delos_zone_inputs() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Delos features-for-zones and zone memberships (fixed across folds)."""
+    delos_locs = (
+        pd.read_csv(DELOS_CSV)[["lon", "lat", "VALUE"]]
+        .rename(columns={"VALUE": "elevation_m"})
+        .assign(id=lambda df: range(len(df)))[["id", "lat", "lon", "elevation_m"]]
+    )
+    cerra_delos = cerra_at(delos_locs, "delos")
+    geo_delos = geo_at(delos_locs, "delos")
+    delos_feats_for_zones = geo_delos.rename(columns={"id": "station_id"}).merge(
+        _monthly_clim(cerra_delos, "id").rename(columns={"id": "station_id"}),
+        on="station_id", how="left",
+    )
+    delos_memberships = compute_zone_memberships(
+        delos_feats_for_zones, northness_col="dem_northness"
+    )
+    return delos_feats_for_zones, delos_memberships
 
 
 # ===========================================================================
@@ -437,49 +435,16 @@ def phase2_loocv(
     Run the full LOOCV loop, writing one parquet per station to validation/loocv/.
     Each parquet contains: date, station_id, obs_*, pred_*, cerra_* columns.
     """
-    # Precompute Delos memberships (fixed, independent of which station is left out)
-    print("   Phase 2: loading Delos grid coordinates …")
-    delos_locs = (
-        pd.read_csv(DELOS_CSV)[["lon", "lat", "VALUE"]]
-        .rename(columns={"VALUE": "elevation_m"})
-        .assign(id=lambda df: range(len(df)))[["id", "lat", "lon", "elevation_m"]]
-    )
-    print(f"   -> {len(delos_locs)} Delos grid points")
-
-    # Reuse cached Delos CERRA if available; create it if not
-    _delos_cache = _HERE / "downscaling" / "cache" / "cerra_delos.parquet"
-    (_HERE / "downscaling" / "cache").mkdir(parents=True, exist_ok=True)
-    if _delos_cache.exists():
-        print(f"   Phase 2: loading Delos CERRA from cache  ({_delos_cache.name})")
-        cerra_delos = pd.read_parquet(_delos_cache)
-        print(f"   -> {len(cerra_delos):,} rows")
-    else:
-        print(f"   Phase 2: extracting cubic-interpolated CERRA at Delos grid "
-              f"({YEAR_START}–{YEAR_END})  — this may take several minutes")
-        t0 = time.time()
-        cerra_delos = extract_all(CERRA_DIR, delos_locs, YEAR_START, YEAR_END)
-        cerra_delos.to_parquet(_delos_cache)
-        print(f"   -> {len(cerra_delos):,} rows saved  ({time.time()-t0:.0f}s)")
-
-    print("   Phase 2: computing Delos geo features and zone memberships …")
-    cerra_static_delos = extract_cerra_static(CERRA_DIR, delos_locs)
-    geo_delos_base     = compute_geo_features(delos_locs)
-    geo_delos          = geo_delos_base.merge(cerra_static_delos, on="id", how="left")
-
-    delos_feats_for_zones = geo_delos.rename(columns={"id": "station_id"}).merge(
-        _monthly_clim(cerra_delos, "id").rename(columns={"id": "station_id"}),
-        on="station_id", how="left",
-    )
-    delos_memberships = compute_zone_memberships(
-        delos_feats_for_zones, northness_col="dem_northness"
-    )
+    # Delos memberships are fixed, independent of which station is left out
+    print("   Phase 2: Delos CERRA, geo features and zone memberships …")
+    delos_feats_for_zones, delos_memberships = _delos_zone_inputs()
     print(f"   -> Delos zone memberships computed for {len(delos_memberships)} grid points")
 
     station_ids = station_locs["id"].tolist()
     print(f"\n   Phase 2: starting LOOCV over {len(station_ids)} stations")
 
     for i, s in enumerate(station_ids):
-        out_path = _LOOCV_DIR / f"loocv_{s}.parquet"
+        out_path = _station_file(_LOOCV_DIR, s)
         if out_path.exists() and not LOOCV_OVERWRITE:
             print(f"   [{i+1}/{len(station_ids)}] {s}: skipping (file exists)")
             continue
@@ -563,9 +528,9 @@ def phase2_loocv(
             .merge(s_nearest, on=["station_id", "date"], how="left")
         )
 
-        # Convert CERRA precipitation to mm for direct comparison
+        # CERRA precipitation is already mm (tp is kg m-2)
         if "cerra_precip" in merged.columns:
-            merged["cerra_precip_mm"] = merged["cerra_precip"] * CERRA_PRECIP_MM_FACTOR
+            merged["cerra_precip_mm"] = merged["cerra_precip"]
 
         merged.to_parquet(out_path, index=False)
         elapsed = time.time() - t0
@@ -575,7 +540,7 @@ def phase2_loocv(
               f"{len(merged):,} rows ({date_range}), "
               f"{elapsed:.0f}s  -> {out_path.name}")
 
-    completed = sorted(_LOOCV_DIR.glob("loocv_*.parquet"))
+    completed = _station_files(_LOOCV_DIR)
     print(f"\n   Phase 2 complete — {len(completed)} station files in {_LOOCV_DIR}")
 
 
@@ -625,7 +590,7 @@ def phase2_env_loocv(
 
         # --- LOOCV folds for this environment ---
         for i, s in enumerate(env_station_ids):
-            out_path = env_dir / f"loocv_{s}.parquet"
+            out_path = _station_file(env_dir, s)
             if out_path.exists() and not ENV_LOOCV_OVERWRITE:
                 print(f"   [{i+1}/{len(env_station_ids)}] {s}: skipping (file exists)")
                 continue
@@ -711,7 +676,7 @@ def phase2_env_loocv(
                 .merge(s_nearest,     on=["station_id", "date"], how="left")
             )
             if "cerra_precip" in merged.columns:
-                merged["cerra_precip_mm"] = merged["cerra_precip"] * CERRA_PRECIP_MM_FACTOR
+                merged["cerra_precip_mm"] = merged["cerra_precip"]
 
             merged.to_parquet(out_path, index=False)
             elapsed    = time.time() - t0
@@ -720,7 +685,7 @@ def phase2_env_loocv(
             print(f"   Fold [{i+1}/{len(env_station_ids)}] DONE  {s}: "
                   f"{len(merged):,} rows ({date_range}), {elapsed:.0f}s  -> {out_path.name}")
 
-        env_done = sorted(env_dir.glob("loocv_*.parquet"))
+        env_done = _station_files(env_dir)
         print(f"\n   Group '{env_name}' complete — {len(env_done)} files in {env_dir}")
 
     total = sorted(_ENV_LOOCV_BASE.glob("*/loocv_*.parquet"))
@@ -758,7 +723,7 @@ def _annual_indices(df: pd.DataFrame, r99p_thresh: float) -> pd.DataFrame:
     if "cerra_precip_mm" in df.columns:
         df["cerra_prcp"] = df["cerra_precip_mm"]
     elif "cerra_precip" in df.columns:
-        df["cerra_prcp"] = df["cerra_precip"] * CERRA_PRECIP_MM_FACTOR
+        df["cerra_prcp"] = df["cerra_precip"]
     else:
         df["cerra_prcp"] = 0.0
 
@@ -832,7 +797,7 @@ def _monthly_indices(df: pd.DataFrame, r99p_thresh: float) -> pd.DataFrame:
     if "cerra_precip_mm" in df.columns:
         df["cerra_prcp"] = df["cerra_precip_mm"]
     elif "cerra_precip" in df.columns:
-        df["cerra_prcp"] = df["cerra_precip"] * CERRA_PRECIP_MM_FACTOR
+        df["cerra_prcp"] = df["cerra_precip"]
     else:
         df["cerra_prcp"] = 0.0
 
@@ -968,7 +933,7 @@ def _add_precip_eqm_to_dir(loocv_dir: Path) -> None:
     """
     if not PRECIP_EQM_ENABLE:
         return
-    files = sorted(loocv_dir.glob("loocv_*.parquet"))
+    files = _station_files(loocv_dir)
     if len(files) < 2:
         print(f"   EQM: <2 station files in {loocv_dir.name}, skipping")
         return
@@ -980,7 +945,8 @@ def _add_precip_eqm_to_dir(loocv_dir: Path) -> None:
         doy = pd.to_datetime(d["date"]).dt.dayofyear.values
         cache[fp] = {
             "src":   _model_best_source(d),
-            "cerra": d["cerra_precip"].values,     # already mm
+            # CERRA tp is kg m-2, i.e. already mm like obs_prcp_mm.
+            "cerra": d["cerra_precip"].values,
             "obs":   d["obs_prcp_mm"].values,
             "doy":   doy,
         }
@@ -1020,7 +986,7 @@ def phase3_metrics() -> None:
     Load all LOOCV parquet files and compute R²/RMSE/Bias and POD/FAR/CSI metrics.
     Exports 4 CSVs to validation/metrics/.
     """
-    loocv_files = sorted(_LOOCV_DIR.glob("loocv_*.parquet"))
+    loocv_files = _station_files(_LOOCV_DIR)
     if not loocv_files:
         print(f"   Phase 3: no LOOCV parquet files found in {_LOOCV_DIR}")
         return
@@ -1045,7 +1011,7 @@ def phase3_metrics() -> None:
     mon_all_cerra: dict[str, list] = {}
 
     for fi, fpath in enumerate(loocv_files, 1):
-        sid = fpath.stem.replace("loocv_", "")
+        sid = _station_id(fpath)
         print(f"   [{fi}/{n_files}] {sid} …", flush=True)
         df  = pd.read_parquet(fpath)
         df["date"] = pd.to_datetime(df["date"])
@@ -1055,7 +1021,7 @@ def phase3_metrics() -> None:
         if "cerra_precip_mm" in df.columns:
             df["cerra_prcp"] = df["cerra_precip_mm"].values
         elif "cerra_precip" in df.columns:
-            df["cerra_prcp"] = df["cerra_precip"].values * CERRA_PRECIP_MM_FACTOR
+            df["cerra_prcp"] = df["cerra_precip"].values
         else:
             df["cerra_prcp"] = 0.0
 
@@ -1250,7 +1216,7 @@ def phase3_env_metrics() -> None:
             print(f"   Group '{env_name}': directory not found, skipping")
             continue
 
-        loocv_files = sorted(env_dir.glob("loocv_*.parquet"))
+        loocv_files = _station_files(env_dir)
         if not loocv_files:
             print(f"   Group '{env_name}': no parquet files found, skipping")
             continue
@@ -1261,7 +1227,7 @@ def phase3_env_metrics() -> None:
         print(f"\n   ── Group: {env_cfg['label']}  ({len(loocv_files)} files)")
 
         for fi, fpath in enumerate(loocv_files, 1):
-            sid = fpath.stem.replace("loocv_", "")
+            sid = _station_id(fpath)
             print(f"   [{fi}/{len(loocv_files)}] {sid} …", flush=True)
             df = pd.read_parquet(fpath)
             df["date"] = pd.to_datetime(df["date"])
@@ -1271,7 +1237,7 @@ def phase3_env_metrics() -> None:
             if "cerra_precip_mm" in df.columns:
                 df["cerra_prcp"] = df["cerra_precip_mm"].values
             elif "cerra_precip" in df.columns:
-                df["cerra_prcp"] = df["cerra_precip"].values * CERRA_PRECIP_MM_FACTOR
+                df["cerra_prcp"] = df["cerra_precip"].values
             else:
                 df["cerra_prcp"] = 0.0
 
@@ -1350,48 +1316,15 @@ def phase3_env_metrics() -> None:
 def inspect_zone_weights() -> None:
     """
     Compute and export per-station similarity weights for each Delos zone using
-    the full station network (no fold held out).  Requires Phase 1 cache to exist.
+    the full station network (no fold held out).
 
     Output: validation/zone_weights.csv
       Columns: station_id, lat, lon, elevation_m, is_island,
                zone_0_weight, …, zone_{N-1}_weight,
                dominant_zone (zone with highest weight)
     """
-    print("Loading Phase 1 cache …")
-    stations     = pd.read_parquet(_F_STATION_OBS)
-    geo_base     = pd.read_parquet(_F_STATION_GEO)
-    cerra_static = pd.read_parquet(_F_CERRA_STATIC)
-    geo_stations = geo_base.merge(cerra_static, on="id", how="left")
-    cerra_interp = pd.read_parquet(_CERRA_INTERP_CACHE)
-
-    delos_locs = (
-        pd.read_csv(DELOS_CSV)[["lon", "lat", "VALUE"]]
-        .rename(columns={"VALUE": "elevation_m"})
-        .assign(id=lambda df: range(len(df)))[["id", "lat", "lon", "elevation_m"]]
-    )
-
-    _delos_cache = _HERE / "downscaling" / "cache" / "cerra_delos.parquet"
-    if not _delos_cache.exists():
-        print(f"   {_delos_cache.name} not found — extracting cubic-interpolated CERRA "
-              f"at Delos grid ({YEAR_START}–{YEAR_END})  … this may take several minutes")
-        (_HERE / "downscaling" / "cache").mkdir(parents=True, exist_ok=True)
-        t0 = time.time()
-        cerra_delos = extract_all(CERRA_DIR, delos_locs, YEAR_START, YEAR_END)
-        cerra_delos.to_parquet(_delos_cache)
-        print(f"   -> {len(cerra_delos):,} rows saved  ({time.time()-t0:.0f}s)")
-    else:
-        cerra_delos = pd.read_parquet(_delos_cache)
-
-    cerra_static_delos    = extract_cerra_static(CERRA_DIR, delos_locs)
-    geo_delos_base        = compute_geo_features(delos_locs)
-    geo_delos             = geo_delos_base.merge(cerra_static_delos, on="id", how="left")
-    delos_feats_for_zones = geo_delos.rename(columns={"id": "station_id"}).merge(
-        _monthly_clim(cerra_delos, "id").rename(columns={"id": "station_id"}),
-        on="station_id", how="left",
-    )
-    delos_memberships = compute_zone_memberships(
-        delos_feats_for_zones, northness_col="dem_northness"
-    )
+    stations, _, _, geo_stations, cerra_interp = phase1_build_dataset()
+    delos_feats_for_zones, delos_memberships = _delos_zone_inputs()
 
     # Full station feature matrix (all stations, no fold exclusion)
     train_feats = geo_stations.rename(columns={"id": "station_id"}).merge(
@@ -1488,18 +1421,8 @@ def main() -> None:
          cerra_nearest, geo_stations, cerra_interp) = phase1_build_dataset()
     elif needs_data:
         print("\n━━ Phase 1  Skipped — loading cached data")
-        stations      = pd.read_parquet(_F_STATION_OBS)
-        cerra_nearest = pd.read_parquet(_F_CERRA_NEAREST)
-        geo_base      = pd.read_parquet(_F_STATION_GEO)
-        cerra_static  = pd.read_parquet(_F_CERRA_STATIC)
-        geo_stations  = geo_base.merge(cerra_static, on="id", how="left")
-        cerra_interp  = pd.read_parquet(_CERRA_INTERP_CACHE)
-        station_locs  = (
-            stations[["station_id", "lat", "lon", "elevation_m"]]
-            .drop_duplicates("station_id")
-            .rename(columns={"station_id": "id"})
-            .reset_index(drop=True)
-        )
+        (stations, station_locs,
+         cerra_nearest, geo_stations, cerra_interp) = phase1_build_dataset()
 
     if 2 in env_phases:
         print("\n━━ Env Phase 2  Environment-group LOOCV training and prediction")

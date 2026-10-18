@@ -13,12 +13,14 @@ Seven climate variables are modelled independently:
   wind               — mean wind speed (m/s)
   gust               — maximum wind gust (m/s)
 
-For each variable (except precipitation) three LightGBM models are trained per
-zone, one per quantile level: p10 (q=0.1), p50 (q=0.5), p90 (q=0.9).
-Wind and gust additionally get a separate mean-regression model per zone.
+Temperature and RH (_ZONE_VARS) get one LightGBM model per zone and quantile
+level: p10 (q=0.1), p50 (q=0.5), p90 (q=0.9).  Wind and gust get a single
+pooled model per quantile plus a mean-regression model.  Precipitation gets a
+single pooled two-part model (below).  Zone splitting was dropped for
+precip/wind/gust: on an island this small it only added variance.
 
-ZONE ARCHITECTURE (Proposition 8)
-----------------------------------
+ZONE ARCHITECTURE (temperature and RH only)
+-------------------------------------------
 N_ZONES independent model families are trained.  For zone k, each donor
 station's sample weight is:
 
@@ -40,14 +42,19 @@ Prediction time: each Delos point gets predictions from all N_ZONES models,
 then takes the membership-weighted average (see predict.py).
 
 Model file naming convention:
-  <var>_<tag>_zone<k>.txt   e.g. tmean_p50_zone0.txt, wind_mean_zone2.txt
-  precip_occ_zone<k>.txt    e.g. precip_occ_zone1.txt
+  <var>_<tag>_zone<k>.txt   temperature/RH, e.g. tmean_p50_zone0.txt
+  <var>_<tag>.txt           wind/gust/precip, e.g. wind_p50.txt, wind_mean.txt
+
+Before a variable is trained, every existing <var>_*.txt in model_dir is
+removed, so files from an older architecture (e.g. precip_occ_zone*.txt) can
+never be picked up by predict.py alongside the new ones.
 
 PRECIPITATION MODEL
 -------------------
-Two sub-models per zone (same two-part architecture as before):
+One pooled model set:
   1. Occurrence classifier: P(daily precip > 0.1 mm)
-  2. Conditional quantile regressors: p10, p50, p90 on wet days
+  2. Conditional quantile regressors: p10, p50, p90, p95, p99 on wet days
+  3. Conditional mean (Gamma objective) on wet days
 
 FEATURE MATRIX
 --------------
@@ -142,7 +149,7 @@ def build_training_df(
 
     Parameters
     ----------
-    stations            : station obs from station_ingest.load_stations()
+    stations            : station obs from archive_ingest.load_station_observations()
     cerra               : CERRA-at-stations from cerra_extract.extract_all()
     geo                 : geographic features from geo_features.compute_geo_features(),
                           enriched with cerra_elev_m / cerra_northness / cerra_eastness
@@ -288,6 +295,8 @@ def train_all(
         X = sub[available].values
         y = sub[target_col].values
 
+        _remove_stale_models(model_dir, var)
+
         if var in _ZONE_VARS:
             for k in range(N_ZONES):
                 weight_col = f"zone_weight_{k}"
@@ -316,6 +325,11 @@ def train_all(
 # ---------------------------------------------------------------------------
 # Internal training helpers
 # ---------------------------------------------------------------------------
+
+def _remove_stale_models(model_dir: Path, var: str) -> None:
+    """Delete every <var>_*.txt so only this run's models exist for var."""
+    for old in Path(model_dir).glob(f"{var}_*.txt"):
+        old.unlink()
 
 def _train_mean(var: str, X, y, w, model_dir, models, zone: int | None,
                 n_boost: int | None = None) -> None:

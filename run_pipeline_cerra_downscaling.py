@@ -10,7 +10,7 @@ LightGBM quantile-regression models on NOAA GSOD station observations +
 CERRA reanalysis predictors, then applies those models to every point in
 the Delos target grid.
 
-  Step 1  Load NOAA GSOD station data (station_ingest.py)
+  Step 1  Load station observations from the consolidated archive (archive_ingest.py)
   Step 2  Extract CERRA predictors at station locations (cerra_extract.py)
   Step 3  Extract CERRA predictors at Delos grid points (cerra_extract.py)
   Step 4  Extract static CERRA terrain features at both sets of locations
@@ -35,9 +35,13 @@ NEW FEATURES ADDED (vs. original pipeline)
 
 CACHING
 -------
-CERRA extraction (steps 2 and 3) is slow (~hours on first run).  Results are
-cached as Parquet files under downscaling/cache/.  Delete these files to force
-a full re-extraction (e.g. after adding new CERRA years or downloading wind direction).
+CERRA extraction (steps 2 and 3) and geographic features (steps 4-5) are slow
+(hours for ~1,200 stations).  They are cached per location id under
+config.CACHE_DIR (downscaling/cache.py): a run extracts only the ids its cache
+lacks, so a regenerated station archive adds its new stations instead of being
+silently matched against an old station set.  The CERRA file name carries the
+year range.  Delete a cache file to force re-extraction (e.g. after changing
+the extraction code or re-downloading CERRA).
 
 USAGE
 -----
@@ -55,29 +59,25 @@ import time
 
 import pandas as pd
 
-from downscaling.cerra_extract import extract_all, extract_cerra_static
+from downscaling.cache import cerra_at, geo_at
 from downscaling.config import (
-    CERRA_DIR,
     DELOS_CSV,
     MODEL_DIR,
     OUT_DIR,
-    ROOT,
-    STATION_BBOX,
-    STATION_DIR,
+    ELEVATION_OVERRIDES_PATH,
+    STATION_ARCHIVE_DIR,
     YEAR_END,
     YEAR_START,
 )
-from downscaling.geo_features import compute_geo_features
 from downscaling.predict import predict_delos
 from downscaling.similarity import (
     N_ZONES,
     compute_zone_memberships,
     compute_zone_similarity,
 )
-from downscaling.station_ingest import load_stations
+from downscaling.archive_ingest import load_station_observations
 from downscaling.train import build_training_df, train_all
 
-_CACHE = ROOT / "downscaling" / "cache"
 _ALL_VARS = ["tmean", "tmin", "tmax", "rh", "precip", "wind", "gust"]
 
 
@@ -115,14 +115,15 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    _CACHE.mkdir(parents=True, exist_ok=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
     # ── 1. Station observations ──────────────────────────────────────────────
-    print("━━ 1/9  Ingesting GSOD station data")
+    print("━━ 1/9  Loading station observations from the consolidated archive")
     t0 = time.time()
-    stations = load_stations(STATION_DIR, YEAR_START, YEAR_END, **STATION_BBOX)
+    stations = load_station_observations(
+        STATION_ARCHIVE_DIR, YEAR_START, YEAR_END, ELEVATION_OVERRIDES_PATH
+    )
     print(f"   {len(stations)} station-days from {stations['station_id'].nunique()} stations "
           f"({time.time()-t0:.0f}s)")
 
@@ -135,16 +136,9 @@ def main() -> None:
     # ── 2. CERRA at station locations ────────────────────────────────────────
     print("━━ 2/9  Extracting CERRA values at station locations")
     t0 = time.time()
-    cache_path = _CACHE / "cerra_stations.parquet"
-    if cache_path.exists():
-        cerra_stations = pd.read_parquet(cache_path)
-        print(f"   loaded from cache ({time.time()-t0:.0f}s)")
-    else:
-        cerra_stations = extract_all(CERRA_DIR, station_locs, YEAR_START, YEAR_END)
-        cerra_stations.to_parquet(cache_path)
-        print(f"   extracted and cached ({time.time()-t0:.0f}s)")
+    cerra_stations = cerra_at(station_locs, "stations")
     _assert_full_month_coverage(cerra_stations, "cerra_stations")
-    print(f"   {len(cerra_stations)} rows")
+    print(f"   {len(cerra_stations)} rows ({time.time()-t0:.0f}s)")
 
     # ── 3. CERRA at Delos grid ───────────────────────────────────────────────
     print("━━ 3/9  Extracting CERRA values at Delos grid points")
@@ -154,41 +148,19 @@ def main() -> None:
         .assign(id=lambda df: range(len(df)))[["id", "lat", "lon", "elevation_m"]]
     )
     t0 = time.time()
-    cache_path = _CACHE / "cerra_delos.parquet"
-    if cache_path.exists():
-        cerra_delos = pd.read_parquet(cache_path)
-        print(f"   loaded from cache ({time.time()-t0:.0f}s)")
-    else:
-        cerra_delos = extract_all(CERRA_DIR, delos_locs, YEAR_START, YEAR_END)
-        cerra_delos.to_parquet(cache_path)
-        print(f"   extracted and cached ({time.time()-t0:.0f}s)")
+    cerra_delos = cerra_at(delos_locs, "delos")
     _assert_full_month_coverage(cerra_delos, "cerra_delos")
-    print(f"   {len(cerra_delos)} rows")
+    print(f"   {len(cerra_delos)} rows ({time.time()-t0:.0f}s)")
 
-    # ── 4. Static CERRA terrain features ────────────────────────────────────
-    # Requires cerra_data/orography/cerra_orography.nc (download via cerra_data.py).
-    # Returns cerra_elev_m, cerra_northness, cerra_eastness for each location.
-    print("━━ 4/9  Extracting static CERRA terrain features (orography)")
+    # ── 4-5. Static CERRA terrain + geographic features ─────────────────────
+    # CERRA orography (needs cerra_data/orography/cerra_orography.nc):
+    #   cerra_elev_m, cerra_northness, cerra_eastness.
+    # Geography: coast_dist_km, is_island, fetch_N…NW, dem_northness/eastness,
+    #   dem_slope_deg, tpi_500m, tpi_2000m, svf.
+    print("━━ 4-5/9  Static CERRA terrain + geographic features")
     t0 = time.time()
-    cerra_static_stations = extract_cerra_static(CERRA_DIR, station_locs)
-    cerra_static_delos    = extract_cerra_static(CERRA_DIR, delos_locs)
-    print(f"   done ({time.time()-t0:.0f}s)")
-
-    # ── 5. Geographic features ───────────────────────────────────────────────
-    # Computes: coast_dist_km, is_island, fetch_N…NW, dem_northness/eastness,
-    # dem_slope_deg, tpi_500m, tpi_2000m, svf
-    print("━━ 5/9  Computing geographic features")
-    t0 = time.time()
-    geo_stations_base = compute_geo_features(station_locs)
-    geo_delos_base    = compute_geo_features(delos_locs)
-
-    # Merge static CERRA terrain features into the geo DataFrames
-    geo_stations = geo_stations_base.merge(
-        cerra_static_stations, on="id", how="left"
-    )
-    geo_delos = geo_delos_base.merge(
-        cerra_static_delos, on="id", how="left"
-    )
+    geo_stations = geo_at(station_locs, "stations")
+    geo_delos    = geo_at(delos_locs, "delos")
     print(f"   done ({time.time()-t0:.0f}s)")
 
     # ── 6. Soft zone memberships ─────────────────────────────────────────────
@@ -257,7 +229,7 @@ def main() -> None:
         on=["station_id", "date"], how="inner",
     )
     _donor_obs   = _donor["prcp_mm"].values
-    _donor_cerra = _donor["cerra_precip"].values
+    _donor_cerra = _donor["cerra_precip"].values   # CERRA tp is kg m-2 = mm
     _donor_doy   = pd.to_datetime(_donor["date"]).dt.dayofyear.values
     predict_delos(
         cerra_delos, geo_delos, MODEL_DIR, DELOS_CSV, output_path,

@@ -54,7 +54,7 @@ CERRA distinguishes two stream types, each with a different file layout:
   which the wind blows (0° = from North → southward flow → v10 < 0).
 
   Forecast stream  — sub-daily accumulations, stored in yearly files
-    tp   : total precipitation (m) — accumulated to midnight; one value
+    tp   : total precipitation (kg m-2 = mm) — accumulated to midnight; one value
            per day taken at the 00:00 Z step.
     fg10 : 10-m wind gust (m/s) — daily maximum across all lead times
            within each forecast initialisation day.
@@ -113,7 +113,7 @@ _ANALYSIS_OUT = {
 # CERRA forecast variables
 # ---------------------------------------------------------------------------
 # Mapping: short_key → (subfolder_name, nc_variable_name)
-# tp   : total precipitation accumulated over the forecast period (m)
+# tp   : total precipitation accumulated over the forecast period (kg m-2 = mm)
 # fg10 : maximum 10-m wind gust since the previous post-processing step (m/s)
 _FORECAST_VARS = {
     "tp":   ("total_precipitation",                                   "tp",   "daily_total"),

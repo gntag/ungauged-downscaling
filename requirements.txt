@@ -11,6 +11,7 @@ scipy
 
 # --- Machine learning ---
 lightgbm
+scikit-learn      # downscaling/fold_manifest.py — KMeans spatial-fold blocking
 
 # --- NetCDF / Zarr I/O ---
 xarray
@@ -31,3 +32,10 @@ pillow            # PIL — image handling in plot scripts
 # --- Data acquisition ---
 cdsapi            # Copernicus CDS API client (CERRA + land masks)
 requests          # HTTP downloads (raster/delos_mapzen_s2coast.py DEM tiles)
+
+# --- The station archive ----------------------------------------------------
+# downscaling/archive_ingest.py reads the archive and uses its flag-layer
+# definitions, so the package must be importable. It builds the archive; this
+# repository models with it. It is not on PyPI; install it from GitHub:
+#     pip install git+https://github.com/gntag/station-archive.git
+# or from a local checkout:  pip install -e /path/to/station-archive

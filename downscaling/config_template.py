@@ -92,13 +92,59 @@ DELOS_CSV = ROOT / "aurehly_PCs_dilos.csv"
 DELOS_DEM_TIF = ROOT / "raster" / "delos_mapzen_s2coast.tif"
 
 # ---------------------------------------------------------------------------
-# Station observations (NOAA GSOD, via Station_Data/Station_Data.py)
+# Consolidated station archive (Step 1 output; MACHINE-SPECIFIC drive letter)
 # ---------------------------------------------------------------------------
-# Layout: <STATION_DIR>/<year>/<station_id>.csv
-STATION_DIR = ROOT / "Station_Data" / "downloaded_station_data"
+# The single source of station observations for every model. Read it
+# through archive_ingest.load_station_observations(). See
+# AGENTS.md (Part B) "Step 1 outcome" for what it contains.
+# Expected layout:
+#   <STATION_ARCHIVE_DIR>/canonical/canonical_stations.csv, duplicate_evidence.csv,
+#       station_aliases.csv
+#   <STATION_ARCHIVE_DIR>/consolidated/observations_consolidated/part-*.parquet
+#   <STATION_ARCHIVE_DIR>/derived/fold_manifest.parquet   (written by fold_manifest.py)
+STATION_ARCHIVE_DIR = Path("/path/to/station_archive")  # <-- EDIT FOR YOUR MACHINE
 
-# Geographic bounding box that filters which stations are loaded.
-# Covers the eastern Mediterranean / Aegean region generously.
+# Reviewed elevation corrections, applied on top of the (immutable) Step 1
+# canonical_stations.csv at read time.
+#
+# The archive is authoritative: `station-archive dem` writes this file, settling
+# each disagreement against AWS Terrain Tiles and recording the evidence in the
+# row's own 'reason'. It is version-controlled in the station-archive repo, so
+# pointing at it directly keeps one copy rather than a local one that drifts --
+# which it had: the local copy held 1 correction while the archive held 25.
+# downscaling/data/elevation_overrides.csv is kept only as an offline fallback.
+ELEVATION_OVERRIDES_PATH = STATION_ARCHIVE_DIR / "review" / "elevation_overrides.csv"
+
+FOLD_MANIFEST_PATH = STATION_ARCHIVE_DIR / "derived" / "fold_manifest.parquet"
+
+# Number of grouped spatial-fold CV folds (KMeans on station coordinates).
+# Used as the single OOF protocol for every Step 2 model, including
+# LightGBM -- replaces true per-station LOOCV for compute-cost reasons
+# (see Step 2 Design Decision Record). Each fold is a real geographic
+# cluster, so it doubles as the plan's "leave-region-out" harder test.
+#
+# 15 is measured, not chosen: see downscaling/fold_sizing.py, which derives it
+# and can re-derive it. Blocked CV only means anything if a held-out station is
+# not predictable from the training stations left around it, so the block has
+# to be wider than the distance over which stations still inform each other.
+# On this archive precipitation falls below r=0.5 at 100-150 km, and 15 folds
+# put the median held-out station 106 km from the nearest training station.
+# The previous value of 20 left that at 94 km with over half the held-out
+# stations within 100 km of training, and produced a 6-station fold that
+# metrics.py would have weighted equally with a 293-station one.
+#
+# Caveat that no fold count fixes: monthly TEMPERATURE anomalies here are still
+# correlated at ~0.6 across 900 km, so for tas/tasmax this CV measures
+# interpolation among correlated sites, not extrapolation to an ungauged
+# region. Report it as such.
+N_SPATIAL_FOLDS = 15
+FOLD_MANIFEST_SEED = 0
+
+# Optional geographic filter for load_station_observations(bbox=...). NOT
+# applied by default: the archive is built to this box plus a 2-degree
+# buffer, and those buffer stations are deliberately kept as training
+# evidence -- 882 of the 1,537 canonical stations fall outside this box.
+# Pass it explicitly only to restrict training to the target area.
 STATION_BBOX = dict(lat_min=33.0, lat_max=43.0, lon_min=11.0, lon_max=32.0)
 
 # ---------------------------------------------------------------------------
@@ -107,10 +153,33 @@ STATION_BBOX = dict(lat_min=33.0, lat_max=43.0, lon_min=11.0, lon_max=32.0)
 OUT_DIR   = ROOT / "downscaling" / "output"
 MODEL_DIR = ROOT / "downscaling" / "models"
 
+# CERRA extractions and geographic features, keyed by location id. These are the
+# slow steps (hours for ~1,200 stations), so every script shares one cache and
+# extracts only the ids it is missing (downscaling/cache.py). The station set is
+# large enough that this belongs on a drive with space, not the repository drive.
+CACHE_DIR = ROOT / "downscaling" / "cache"   # <-- EDIT: put on a drive with space (E: here)
+
 # Zarr stores produced by predict.py and consumed by post_processing_cerra_downscaling.py
 POSTPROCESS_SOURCE_ZARR  = OUT_DIR / "delos_downscaled.zarr"          # raw quantile output
 POSTPROCESS_DAILY_ZARR   = OUT_DIR / "delos_downscaled_daily.zarr"    # daily best-estimate
 POSTPROCESS_PLOT_DIR     = OUT_DIR / "delos_downscaled_plots"
+
+# Zarr store produced by damage_postprocessing.py from POSTPROCESS_DAILY_ZARR.
+# Part of the beta damage-function experiment (AGENTS.md, "Damage functions (beta)").
+DAMAGE_INDICES_ZARR = OUT_DIR / "delos_damage_indices.zarr"
+
+# Marble parameterization for damage_functions.carbonate_recession metadata
+# (Naxian chosen for v1: the best-quantified marble attested on Delos;
+# not applied as a formula multiplier, recorded for provenance only).
+DAMAGE_MARBLE = "naxian"
+
+# ---------------------------------------------------------------------------
+# CORDEX-projection damage indices (damage_postprocessing_cordex.py)
+# ---------------------------------------------------------------------------
+# Point this at the directory of {model}_bc_{scenario}.nc files produced by
+# cordex_bias_correct.py (matches plt_config.py's INPUT_DIR convention).
+DAMAGE_CORDEX_INPUT_DIR  = ROOT / "downscaling" / "ba_downscaled"   # <-- EDIT IF NEEDED
+DAMAGE_CORDEX_OUTPUT_DIR = OUT_DIR / "damage_indices_cordex"
 
 # Which post-processing steps to execute: "daily", "plots", or "both"
 POSTPROCESS_MODE = "both"
@@ -412,6 +481,10 @@ ZONE_ELEV_MAX_M   = 110.0  # slightly above Delos's highest peak (~102 m)
 # ---------------------------------------------------------------------------
 # 0 °C in Kelvin — used when converting CERRA/CORDEX temperature from K → °C.
 KELVIN_OFFSET = 273.15
+
+# CERRA total precipitation (tp) is in kg m-2, i.e. mm (checked in the NetCDF
+# attributes and against a ~320 mm/yr Delos total), so cerra_precip needs no
+# conversion where it meets observed mm.
 
 # ---------------------------------------------------------------------------
 # CORDEX EUR-11 extraction (server-side paths — MACHINE-SPECIFIC)
