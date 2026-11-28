@@ -14,8 +14,9 @@ What it produces:
   point.
 - **Projections to 2100.** Seven CORDEX regional climate models, bias-adjusted
   against the reference, for the historical, RCP4.5 and RCP8.5 scenarios.
-- **Damage indices (beta).** Marble surface recession, freeze-thaw cycles and
-  salt-crystallization cycles for the site's open-air monuments.
+- **Impact indices (beta).** Marble surface recession, freeze-thaw cycles and
+  salt-crystallization cycles for the site's open-air monuments, and a sea-level
+  exposure map.
 
 > **Station data comes from a companion project:**
 > [**station-archive**](https://github.com/gntag/station-archive). It downloads
@@ -35,8 +36,8 @@ conventions, evaluation results and the research roadmap), see
 2. [Results at a glance](#results-at-a-glance)
 3. [Requirements](#requirements)
 4. [Installation](#installation)
-5. [Getting the input data](#getting-the-input-data)
-6. [Configuration](#configuration)
+5. [Configuration](#configuration)
+6. [Getting the input data](#getting-the-input-data)
 7. [Running](#running)
 8. [Outputs](#outputs)
 9. [Project layout](#project-layout)
@@ -59,9 +60,9 @@ conventions, evaluation results and the research roadmap), see
                                 ▼
           predict at the 516 Delos points  →  historical reference
                                 ▼
-    CORDEX EUR-11 (7 models) bias-adjusted against the reference
+    CORDEX EUR-11 (7 models) bias-adjusted against the reference   (projections/)
                                 ▼
-                 projections to 2100  →  damage indices (beta)
+                 projections to 2100  →  impact indices (beta)  (impacts/)
 ```
 
 **Why geography matters.** The whole island sits inside one or two CERRA cells
@@ -71,11 +72,11 @@ The differences between the windy north coast, the sheltered south and the
 the coast, wind fetch over open sea in eight directions, and terrain.
 
 **Weighting towards stations like Delos.** Temperature and humidity models are
-trained four times, once for each of four island "zones" (north coast, south
-coast, ridge, transitional). Training stations that resemble each zone (low,
-coastal, insular) count more. Each grid point blends the four models by how
-much it belongs to each zone. Precipitation, wind and gust use one pooled model
-each.
+trained four times, once for each of four island "zones" (north-facing coast,
+south-facing coast, ridge, transitional). Training stations that resemble each
+zone (low, coastal, insular) count more. Each grid point blends the four models
+by how much it belongs to each zone. Precipitation, wind and gust use one pooled
+model each.
 
 **Precipitation.** The model alone predicts a near-constant amount on every wet
 day, which underestimates totals and misses extremes. The final daily value
@@ -85,15 +86,19 @@ local structure.
 
 **Honest evaluation.** Stations are split into 15 geographic groups. Each group
 is predicted by a model trained on the other 14, so every score comes from
-stations the model never saw. Raw CERRA, scored on the same days, is the
-baseline the model has to beat.
+stations the model never saw. The held-out predictions go through the same
+physical constraints as the production field. Raw CERRA, scored on the same
+days, is the baseline the model has to beat.
 
 ---
 
 ## Results at a glance
 
-Out-of-fold scores at 1,168 held-out stations (October 2026), mean absolute
-error (MAE):
+> These are the scores of 18 October 2026. Code fixes made on 28 November 2026
+> change the terrain features and the zone weighting, so every result below must
+> be re-run ([AGENTS.md §15](AGENTS.md#15-known-defects-and-open-work-28-nov-2026)).
+
+Out-of-fold scores at 1,168 held-out stations, mean absolute error (MAE):
 
 | Variable | Model | Raw CERRA | Verdict |
 |---|---:|---:|---|
@@ -109,7 +114,7 @@ For heavy rain (days above 10, 20 and 50 mm), the final precipitation blend
 scores slightly better than CERRA at every threshold (critical success index
 0.27 / 0.19 / 0.10). It still predicts too few heavy days.
 
-The current reference gives Delos a mean temperature of 18.9 °C and 335 mm of
+The 17 October reference gives Delos a mean temperature of 18.9 °C and 335 mm of
 rain a year (1985–2005). Full tables, confidence intervals and the effect of
 each data update: [AGENTS.md §12](AGENTS.md#12-results).
 
@@ -121,7 +126,7 @@ each data update: [AGENTS.md §12](AGENTS.md#12-results).
 - **Memory.** Developed with 64 GB of RAM; the cross-validation benchmark peaked
   at about 8 GB.
 - **Disk.** About **750 GB** for the CERRA files (full domain, 1985–2005, six
-  variables), plus ~2 GB of feature caches. Put both on a data drive.
+  variables), plus a few GB of feature caches. Put both on a data drive.
 - **Time.** Training and predicting the reference takes ~4 hours on a 6-core
   desktop. The full cross-validation benchmark takes ~1.5 days.
 - **Accounts.** A Copernicus Climate Data Store account (free) for CERRA and the
@@ -143,6 +148,41 @@ pip install git+https://github.com/gntag/station-archive.git
 # pip install -e /path/to/station-archive
 ```
 
+The repository ships no ignore rules. Before downloading anything into a clone,
+add your own `.gitignore` (data folders, `downscaling/config.py`,
+`downscaling/plt_config.py`, the grid CSV), and never commit station data.
+
+---
+
+## Configuration
+
+Machine-specific settings live in two files that are not committed. Create them
+before anything else, because every step (including the data downloads) reads
+them:
+
+```bash
+cp downscaling/config_template.py     downscaling/config.py
+cp downscaling/plt_config_template.py downscaling/plt_config.py   # figures only
+```
+
+The settings to edit in `downscaling/config.py` are marked `EDIT`:
+
+```python
+S2COAST_DIR         = Path("/path/to/S2Coast2023_ShapeFile_vector")
+STATION_ARCHIVE_DIR = Path("/path/to/station_archive")   # the built archive
+CACHE_DIR           = Path("/path/with/space/cache")     # CERRA + geo feature caches
+VALIDATION_DIR      = Path("/path/with/space/validation")  # legacy LOOCV outputs
+CERRA_DIR           = Path("/path/with/space/cerra_data")  # optional: default is ./cerra_data
+# server only:
+CORDEX_DIR          = Path("/path/to/CORDEX/archive")
+CORDEX_OUTPUT_DIR   = Path("/path/to/cordex_downscaled/output")
+CORDEX_BC_DIR       = CORDEX_OUTPUT_DIR / "bias_corrected"  # bias-corrected projections
+```
+
+Everything else (years, features, quantiles, zone definitions, precipitation
+blend) has working defaults; each is documented in the template and in
+[AGENTS.md §4](AGENTS.md#4-configuration).
+
 ---
 
 ## Getting the input data
@@ -150,10 +190,10 @@ pip install git+https://github.com/gntag/station-archive.git
 | Data | How to get it |
 |---|---|
 | **Station observations** | Build the archive with [station-archive](https://github.com/gntag/station-archive); its README walks through `discover → fetch → identity → review → consolidate`. Point `STATION_ARCHIVE_DIR` at the result. |
-| **CERRA reanalysis** | `python cerra_data/cerra_data.py --start-year 1985 --end-year 2005` (needs `~/.cdsapirc`, see below) |
+| **CERRA reanalysis** | `python cerra_data/cerra_data.py --start-year 1985 --end-year 2005 [--output-dir <data drive>]` (needs `~/.cdsapirc`, see below). It exits non-zero if any file failed; rerun it to fetch the rest. |
 | **Land-sea masks** | `python land_mask/download_land_masks.py --skip-cordex` (add the CORDEX masks later with `--skip-cerra`) |
 | **Coastline** | S2Coast-2023 10 m shoreline shapefile from coastline.eu (free academic registration); set `S2COAST_DIR` |
-| **Delos elevation model** | `python raster/delos_mapzen_s2coast.py` (downloads public Mapzen terrain tiles; needs the S2Coast shapefile) |
+| **Delos elevation model** | `python -m raster.delos_mapzen_s2coast` (downloads public Mapzen terrain tiles; needs the S2Coast shapefile) |
 | **Target grid** | a CSV with columns `lon`, `lat`, `VALUE` (elevation in m), set as `DELOS_CSV` |
 | **CORDEX EUR-11** (projections only) | ESGF, 7 GCM–RCM pairs × 3 scenarios |
 
@@ -169,34 +209,9 @@ key: <your-personal-api-key>
 
 ---
 
-## Configuration
-
-Machine-specific settings live in two files that are not committed. Copy the
-templates and edit the paths:
-
-```bash
-cp downscaling/config_template.py     downscaling/config.py
-cp downscaling/plt_config_template.py downscaling/plt_config.py   # plotting only
-```
-
-The settings you must edit in `downscaling/config.py`:
-
-```python
-S2COAST_DIR         = Path("/path/to/S2Coast2023_ShapeFile_vector")
-STATION_ARCHIVE_DIR = Path("/path/to/station_archive")   # the built archive
-CACHE_DIR           = Path("/path/with/space/cache")     # CERRA + geo feature caches
-# server only:
-CORDEX_DIR          = Path("/path/to/CORDEX/archive")
-CORDEX_OUTPUT_DIR   = Path("/path/to/cordex_downscaled/output")
-```
-
-Everything else (years, features, quantiles, zone definitions, precipitation
-blend) has working defaults; each is documented in the template and in
-[AGENTS.md §4](AGENTS.md#4-configuration).
-
----
-
 ## Running
+
+Run every command from the repository root.
 
 ### 1. Build the historical reference
 
@@ -204,6 +219,10 @@ blend) has working defaults; each is documented in the template and in
 python run_pipeline_cerra_downscaling.py               # all variables
 python run_pipeline_cerra_downscaling.py --vars precip # retrain one variable
 ```
+
+Retraining one variable works only on a model directory built with the current
+features. After a change to the features (such as the fixes of 28 November 2026),
+retrain all variables; the pipeline refuses to mix old and new models.
 
 The run has nine steps:
 
@@ -217,8 +236,9 @@ The run has nine steps:
 8. Train 63 LightGBM models.
 9. Predict the grid.
 
-CERRA and geographic features are cached per station, so a rerun only extracts
-stations it has not seen. The result is `downscaling/output/delos_downscaled.zarr`.
+CERRA and geographic features are cached per location, so a rerun only extracts
+locations it has not seen, or whose coordinates changed. The result is
+`downscaling/output/delos_downscaled.zarr`.
 
 ### 2. Turn it into daily values and maps
 
@@ -226,7 +246,8 @@ stations it has not seen. The result is `downscaling/output/delos_downscaled.zar
 python post_processing_cerra_downscaling.py --both     # or --daily / --plots
 ```
 
-This writes `downscaling/output/delos_downscaled_daily.zarr` and PNG maps.
+This writes `downscaling/output/delos_downscaled_daily.zarr`, PNG maps and
+`post_processing_plot_summary.csv`.
 
 ### 3. Evaluate (optional, long)
 
@@ -244,24 +265,30 @@ number of folds:
 python -m downscaling.fold_sizing --folds 5 10 15 20
 ```
 
-The older per-station leave-one-out validation is still available
-(`python run_loocv_validation.py --env-phase 1 2 3`). It was designed for a
-126-station network.
+The older leave-one-out validation is still available:
+`python run_loocv_validation.py --delos-phase 2 3` (per station, zone target =
+the Delos grid) or `--env-phase 1 2 3` (24 stations in 4 environment groups).
+It was designed for a 126-station network; Phase 2 files from before
+28 November 2026 must be regenerated ([AGENTS.md §11.3](AGENTS.md#113-legacy-loocv)).
 
-### 4. Projections (on the server holding CORDEX)
+### 4. Projections (`projections/`, on the server holding CORDEX)
 
 ```bash
-python downscaling/cordex_extract.py   # CORDEX → the 516 points
-python cordex_bias_correct.py          # empirical quantile mapping vs the reference
-python ba_postprocessing.py            # ensemble statistics per period
-python plot_ba_data.py                 # 7-panel projection maps
+python -m projections.cordex_extract        # CORDEX → the 516 points
+python -m projections.cordex_bias_correct   # empirical quantile mapping vs the reference
+python -m projections.ba_postprocessing     # ensemble statistics per period
+python -m projections.plot_ba_data          # 7-panel projection maps
 ```
 
-### 5. Damage indices (beta)
+Each script exits non-zero and lists the failures if any model could not be
+processed. Logs go to `projections/logs/`.
+
+### 5. Impacts (`impacts/`, beta)
 
 ```bash
-python damage_postprocessing.py          # from the historical reference
-python damage_postprocessing_cordex.py   # from the bias-corrected projections
+python -m impacts.damage_postprocessing          # from the historical reference
+python -m impacts.damage_postprocessing_cordex   # from the bias-corrected projections
+python -m impacts.plot_delos_sealevel            # sea-level exposure map (DEM only)
 ```
 
 ---
@@ -284,8 +311,9 @@ python damage_postprocessing_cordex.py   # from the bias-corrected projections
 
 - quantiles (`<var>_p10/p50/p90`);
 - wind and gust means;
-- precipitation occurrence probability, wet-day quantiles up to p99, and both
-  precipitation estimates (`precip_best`, `precip_best_eqm`).
+- precipitation occurrence probability, wet-day quantiles up to p99, the wet-day
+  mean `precip_mean`, and both precipitation estimates (`precip_best`,
+  `precip_best_eqm`).
 
 ```python
 import zarr, pandas as pd
@@ -295,34 +323,46 @@ time = pd.to_datetime(z["time"][:], unit="ns")
 tmax = z["tmax_c"][:]          # (n_days, 516)
 ```
 
-**Projections** are written as `{model}_bc_{scenario}.nc` (bias-corrected) and
+**Projections** are written to `CORDEX_BC_DIR` as `{model}_bc_{scenario}.nc`
+(bias-corrected; each variable records the reference it was fitted against) and
 `ba_<var>.csv` (ensemble means for 1985–2005, 2041–60, 2061–80 and 2081–2100).
+
+**Impact indices** are written as `delos_damage_indices.zarr` (reference) and
+`{model}_damage_{scenario}.nc` (projections): annual values per point.
 
 ---
 
 ## Project layout
 
 ```text
-downscaling/                      core package (imported with the repo root on sys.path)
+downscaling/                      library (a namespace package, run from the repo root)
   archive_ingest.py               the only way station data is read
-  cache.py                        per-station CERRA / geography caches
+  cache.py                        per-location CERRA / geography caches, the Delos grid
   cerra_extract.py                CERRA → points (cubic, land-sea aware)
-  geo_features.py                 coast distance, fetch, terrain
+  geo_features.py                 coast distance, fetch, terrain, aspect convention
   similarity.py                   zone memberships and station weights
-  train.py, predict.py            LightGBM training and grid prediction
+  train.py, predict.py            features, LightGBM training, constrained prediction
   bias_correct.py                 quantile mapping (CORDEX EQM, precipitation QM)
-  cordex_extract.py               CORDEX → points (server)
   fold_manifest.py, fold_sizing.py, oof.py, metrics.py   evaluation
+  maps.py                         coastline and grid helpers for map figures
   config_template.py, plt_config_template.py, validation_config.py
   data/elevation_overrides.csv    offline copy of reviewed station elevations
+  tests/
+projections/                      CORDEX → bias-adjusted projections (server)
+  cordex_extract.py, cordex_bias_correct.py, run_log.py
+  ba_postprocessing.py, plot_ba_data.py
+  tests/
+impacts/                          consumers of the climate results (beta)
+  damage_functions.py             recession, freeze-thaw, salt crystallization
+  damage_postprocessing.py, damage_postprocessing_cordex.py
+  plot_delos_sealevel.py          sea-level exposure map
+  tests/
 run_pipeline_cerra_downscaling.py         build the reference
 post_processing_cerra_downscaling.py      daily values + maps
 run_step2_lightgbm_baseline.py            cross-validated benchmark
 run_loocv_validation.py                   legacy validation
-cordex_bias_correct.py, ba_postprocessing.py, plot_ba_data.py   projections
-damage_functions.py, damage_postprocessing*.py                  damage indices (beta)
 cerra_data/, land_mask/, raster/          data acquisition
-plot_delos_sealevel.py                    sea-level figure
+tests/                                    tests of the root scripts
 AGENTS.md                                 full technical reference
 CITATIONS.md                              literature behind the design
 ```
@@ -335,13 +375,15 @@ CITATIONS.md                              literature behind the design
   on. Among them:
   - observations are never adjusted;
   - every score is out-of-fold;
-  - feature derivation is identical in training, prediction and validation;
+  - derived features are defined once and shared by training, prediction and
+    validation;
   - CERRA precipitation is already in mm.
-- **Tests:** `pytest downscaling/tests tests -q` (208 tests, ~2 minutes). The
-  suite is kept outside version control for now. Some tests need the
-  station-archive package, the S2Coast shapefile or local CERRA files.
+- **Tests:** `pytest -q` from the repository root (372 tests, ~3.5 minutes;
+  `pytest.ini` sets the path and the test folders). Tests that need the
+  station-archive package, the S2Coast shapefile or local CERRA files skip when
+  those are absent.
 - **Large files** (caches, models, outputs) belong on a data drive, never in the
-  repository; `.gitignore` excludes them.
+  repository.
 
 ---
 
@@ -352,21 +394,21 @@ open-air marble monuments:
 
 - **Carbonate recession:** stone surface lost to rain dissolving calcite, using
   Lipfert's clean-rain coefficient (18.8 µm per metre of rain).
-- **Freeze-thaw cycles:** days crossing 0 °C with rain.
+- **Freeze-thaw cycles:** days crossing 0 °C with more than 0.1 mm of rain.
 - **Salt crystallization cycles:** relative humidity falling through 75.5 %, the
   point where sea salt crystallizes.
 
 The indices are computed for the whole island grid. Naxian marble is the default
-material. First results, from an earlier version of the reference:
+material. First results, from the June 2026 reference and before the fixes of
+28 November 2026:
 
 - background recession is under 1 mm per century;
 - freeze-thaw is negligible;
 - salt crystallization (~34 cycles a year) is the dominant natural weathering
   mechanism, and it **declines** under RCP4.5 and RCP8.5 as the region dries.
 
-These numbers are preliminary, unvalidated against any field survey, and have not
-yet been regenerated on the current reference. See
-[AGENTS.md §14](AGENTS.md#14-damage-functions-beta).
+These numbers are preliminary, unvalidated against any field survey, and must be
+regenerated. See [AGENTS.md §14](AGENTS.md#14-damage-functions-beta).
 
 ---
 
@@ -378,12 +420,12 @@ yet been regenerated on the current reference. See
   correlated over hundreds of kilometres.
 - Wind, gust and humidity are not yet better than raw CERRA.
 - Precipitation falls on too many days and too few heavy days.
-- The projections and damage indices have not yet been regenerated against the
-  current reference.
+- Every published result predates the code fixes of 28 November 2026 and is
+  waiting to be re-run.
 
 Open work and the planned next steps (neural-network candidates, a reference
 ensemble with uncertainty, trend-preserving bias adjustment) are listed in
-[AGENTS.md §15–16](AGENTS.md#15-known-defects-and-open-work-18-oct-2026).
+[AGENTS.md §15–16](AGENTS.md#15-known-defects-and-open-work-28-nov-2026).
 
 ---
 
@@ -404,4 +446,5 @@ Key methods:
 - bias correction of extremes: Cannon et al. (2015), *J. Climate* 28, 6938–6959;
 - verification scores: Jolliffe & Stephenson (2003), *Forecast Verification*.
 
-The full literature list is in [CITATIONS.md](CITATIONS.md).
+Further sources, each checked against the paper, are in
+[CITATIONS.md](CITATIONS.md).

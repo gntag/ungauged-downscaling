@@ -12,7 +12,7 @@ relies on, what has been measured so far, and what is still open.
   authoritative for anything inside the archive (identity, QC, consolidation,
   homogeneity): <https://github.com/gntag/station-archive>.
 
-Last full update: **18 October 2026**.
+Last full update: **28 November 2026**.
 
 ---
 
@@ -28,8 +28,8 @@ Last full update: **18 October 2026**.
 | Projections | 7 CORDEX EUR-11 GCM–RCM pairs, historical / RCP4.5 / RCP8.5 to 2100, bias-adjusted with EQM against the reference |
 | Impacts (beta) | carbonate-stone recession, freeze-thaw cycles and salt-crystallization cycles for the marble monuments |
 | Evaluation | grouped spatial-fold cross-validation (15 geographic folds), out-of-fold only, scored against raw CERRA |
-| Current state | reference regenerated 17 Oct 2026 from the 16 Oct archive; Step 2A (expanded-data LightGBM benchmark) re-scored 18 Oct 2026 |
-| Headline result | LightGBM beats raw CERRA for temperature (MAE −3 to −13 %, bias removed); the production precipitation blend has better correlation and extremes than CERRA but only ties it on MAE; wind, gust and RH do not beat CERRA |
+| Current state | reference regenerated 17 Oct 2026 and Step 2A re-scored 18 Oct 2026; the code fixes of 28 Nov 2026 (§17) change every result, and the re-runs are pending (§15) |
+| Headline result (pre-fix) | LightGBM beats raw CERRA for temperature (MAE −3 to −13 %, bias removed); the production precipitation blend has better correlation and extremes than CERRA but only ties it on MAE; wind, gust and RH do not beat CERRA |
 
 ---
 
@@ -91,46 +91,55 @@ layers QC flags, homogeneity flags and reviewed elevation overrides on top.
 - The fold manifest and Step 2 outputs are written under the archive's
   `derived/` directory.
 
-### 2.2 The `downscaling/` package
+### 2.2 Layout and the `downscaling/` library
 
-There is no `__init__.py`. It is imported as a namespace package with the repo
-root on `sys.path` (`downscaling/tests/conftest.py` inserts it).
-`cordex_extract.py` instead imports `config` and `cerra_extract` as top-level
-modules and must be run as a script.
+The code is three namespace packages (no `__init__.py`), always run from the
+repository root:
+
+- `downscaling/`: the library and the configuration.
+- `projections/`: the CORDEX chain (extraction, bias adjustment, ensemble
+  statistics, maps). Run as `python -m projections.<script>`.
+- `impacts/`: the consumers of the climate results (the beta damage indices and
+  the sea-level figure). Run as `python -m impacts.<script>`.
+
+The root holds the entry points that build and evaluate the reference. The root
+`pytest.ini` puts the repository root on the path for the tests.
 
 | Module | Role | Key entry points |
 |---|---|---|
 | `config.py` | Every path and knob. **Gitignored**; created from `config_template.py`. | — |
 | `archive_ingest.py` | The **only** read path to station data. Pivots the archive's long table to one row per station-day, layers elevation overrides at read time, attaches homogeneity flags. | `load_station_observations`, `attach_homogeneity_flags`, `find_pinnable_duplicate_pairs` |
-| `cache.py` | Id-keyed caches for CERRA and geo features, shared by every script. Computes only missing ids. Year range and extraction method are in the file name; elevation is always taken from the caller. | `cerra_at(locs, kind, …, nearest_cell=False)`, `geo_at(locs, kind)`, `cached_by_id` |
-| `cerra_extract.py` | CERRA → arbitrary points: 4×4 patch, Delaunay + CloughTocher2D cubic interpolation, land-sea-mask-aware "island patching", daily aggregation, u10/v10 from speed + direction. | `extract_all(cerra_dir, locs[id,lat,lon], y0, y1, nearest_cell=False)`, `extract_cerra_static` |
-| `geo_features.py` | Static predictors from the S2Coast shoreline and a DEM. | `compute_geo_features(locs[id,lat,lon,elevation_m])` |
+| `cache.py` | Id-keyed caches for CERRA and geo features, shared by every script. Computes only the ids that are missing, that moved by more than 1e-4° (a `<stem>_coords.parquet` record stores each id's lat/lon) or that lack a column the extractor now returns. Year range, extraction method and the geo feature version (`GEO_CACHE_VERSION`, now 3) are in the file name; elevation is always taken from the caller. Also the one loader of the Delos grid. | `cerra_at(locs, kind, …, nearest_cell=False)`, `geo_at(locs, kind)`, `cached_by_id`, `load_delos_points`, `station_locations` |
+| `cerra_extract.py` | CERRA → arbitrary points: 4×4 patch, Delaunay + CloughTocher2D cubic interpolation, land-sea-mask-aware "island patching", daily aggregation, u10/v10 from speed + direction. The static terrain (`cerra_elev_m`, aspect) comes from the same cells as the predictors; sea cells carry no aspect. A missing year, month, file, land-sea mask or orography raises, and so do overlapping files. | `extract_all(cerra_dir, locs[id,lat,lon], y0, y1, nearest_cell=False)`, `extract_cerra_static` |
+| `geo_features.py` | Static predictors from the S2Coast shoreline and a DEM, and the one aspect convention (§8). | `compute_geo_features(locs[id,lat,lon,elevation_m])`, `aspect_components` |
 | `similarity.py` | Soft zone memberships and per-zone donor similarity weights. | `compute_zone_memberships`, `compute_zone_similarity` (`compute_similarity` is legacy, tests only) |
-| `train.py` | Feature derivation + LightGBM training. | `build_training_df`, `train_all` |
-| `predict.py` | Zone-ensemble prediction on the Delos grid, physical constraints, precipitation QM blend, Zarr writer. | `predict_delos` |
-| `bias_correct.py` | EQM library: single-point and vectorised grid fit/apply, day-of-year windows, 360→365-day mapping, seasonal precipitation QM, the blended precipitation estimator. | `fit_eqm`, `apply_eqm`, `fit_eqm_grid`, `apply_eqm_grid`, `seasonal_precip_eqm`, `fit_seasonal_precip_transfers`, `blended_precip_eqm` |
-| `cordex_extract.py` | CORDEX → Delos points (server). Reuses the CERRA patch code; RH from huss + psl (Magnus) for models without `hurs`; keeps the source calendar. | CLI |
+| `train.py` | The single definition of the derived features, the variable sets, LightGBM training, and the feature stamp written beside every model set. | `add_derived_features`, `build_training_df`, `train_all`, `ALL_VARS`, `feature_stamp` |
+| `predict.py` | Zone-ensemble prediction with the physical constraints, shared by production and cross-validation; precipitation QM blend; Zarr writer. Refuses models whose feature stamp differs from the current features. | `predict_rows`, `apply_constraints`, `load_models`, `predict_delos` |
+| `bias_correct.py` | EQM library: single-point and vectorised grid fit/apply, day-of-year windows, 360→365-day mapping, the complete-year filter, seasonal precipitation QM, the blended precipitation estimator. | `fit_eqm`, `apply_eqm`, `fit_eqm_grid`, `apply_eqm_grid`, `complete_years`, `seasonal_precip_eqm`, `fit_seasonal_precip_transfers`, `blended_precip_eqm` |
+| `maps.py` | Map figures: S2Coast coastline (Natural Earth fallback), grid reconstruction, shared style. | `coastline_segments`, `values_to_grid`, `edges_from_centers`, `apply_map_style` |
 | `fold_manifest.py` | Frozen fold assignment: KMeans on cos(lat)-scaled coordinates, union-find pinning of duplicate-risk pairs. | `build_fold_manifest`, `load_fold_manifest` |
 | `fold_sizing.py` | The measurement behind `N_SPATIAL_FOLDS`: decorrelation distance against held-out separation. | `python -m downscaling.fold_sizing` |
-| `oof.py` | Grouped spatial-fold CV runner writing the common out-of-fold (OOF) schema, with per-fold checkpoint/resume. | `run_grouped_cv`, `predict_oof`, `add_precip_eqm`, `monthly_climatology` |
+| `oof.py` | Grouped spatial-fold CV runner writing the common out-of-fold (OOF) schema, with per-fold checkpoint/resume. Predicts through `predict.predict_rows`, so it scores the production estimator; resumes only checkpoints with the current feature stamp. | `run_grouped_cv`, `predict_oof`, `add_precip_eqm`, `precip_donor_pairs`, `monthly_climatology`, `zone_features` |
 | `metrics.py` | Station- and region-weighted core metrics, per-variable guardrails, paired station-block bootstrap CIs. | `compute_metric_table`, `compute_guardrails`, `paired_bootstrap_ci` |
 | `validation_config.py` | Thresholds and environment groups for the legacy LOOCV script. | — |
-| `plt_config.py` | Plot paths and styles for the CORDEX figures. **Gitignored**; from `plt_config_template.py`. | — |
+| `plt_config.py` | Figure output paths and styles for the projection and sea-level figures (input paths live in `config.py`). **Gitignored**; from `plt_config_template.py`. | — |
 | `data/elevation_overrides.csv` | Offline fallback copy of the archive's reviewed elevation overrides. | — |
 
-### 2.3 Top-level scripts
+### 2.3 Scripts
 
 | Script | Purpose |
 |---|---|
 | `run_pipeline_cerra_downscaling.py` | Train on all stations and predict the Delos reference (9 steps, see §3). |
 | `post_processing_cerra_downscaling.py` | Quantile Zarr → daily best-estimate Zarr + PNG maps. |
 | `run_step2_lightgbm_baseline.py` | Step 2A benchmark: fold manifest, grouped spatial CV, metric and guardrail tables. |
-| `run_loocv_validation.py` | Legacy per-station and environment-group LOOCV (written for the 126-station GSOD era). |
-| `cordex_bias_correct.py` | EQM of CORDEX against the daily reference (server). |
-| `ba_postprocessing.py`, `plot_ba_data.py` | Ensemble statistics and 7-panel projection maps (server). |
-| `plot_delos_sealevel.py` | Sea-level risk figure. |
-| `damage_functions.py`, `damage_postprocessing.py`, `damage_postprocessing_cordex.py` | Beta damage-function experiment (§14). |
-| `cerra_data/cerra_data.py`, `land_mask/download_land_masks.py`, `raster/delos_mapzen_s2coast.py` | Acquisition: CERRA, land-sea masks, the Delos DEM. |
+| `run_loocv_validation.py` | Legacy per-station and environment-group LOOCV (§11.3). |
+| `projections/cordex_extract.py` | CORDEX → Delos points (server). Reuses the CERRA patch code; RH from huss + psl (Magnus) for models without `hurs`; keeps the source calendar. |
+| `projections/cordex_bias_correct.py` | EQM of CORDEX against the daily reference (server). |
+| `projections/ba_postprocessing.py`, `projections/plot_ba_data.py` | Ensemble statistics and 7-panel projection maps. |
+| `projections/run_log.py` | Shared run loop of the two CORDEX scripts: per-run log, disk check, per-model failures collected and reported with a non-zero exit. |
+| `impacts/damage_functions.py`, `impacts/damage_postprocessing.py`, `impacts/damage_postprocessing_cordex.py` | Beta damage-function experiment (§14). |
+| `impacts/plot_delos_sealevel.py` | Sea-level exposure figure (DEM only; uses no pipeline output). |
+| `cerra_data/cerra_data.py`, `land_mask/download_land_masks.py`, `raster/delos_mapzen_s2coast.py` | Acquisition: CERRA, land-sea masks, the Delos DEM. They exit non-zero when any download fails. |
 
 ### 2.4 What is deliberately not in the repository
 
@@ -138,8 +147,9 @@ modules and must be run as a script.
 - The Delos grid CSV (`aurehly_PCs_dilos*.csv`, columns `lon`, `lat`, `VALUE` =
   elevation in m) is private. `raster/fix_elevation.py` (local, gitignored)
   samples `VALUE` from the DEM.
-- Tests (`downscaling/tests/`, `tests/`) are gitignored; there are 208 of them
-  locally (§10).
+- The ignore rules themselves: `.gitignore` is kept local (listed in
+  `.git/info/exclude`), so a fresh clone carries no ignore rules. Never run
+  `git add -A` in a clone that holds data, `config.py` or the private grid CSV.
 - All data, caches, models and outputs.
 - The damage experiment's working notes (summarised in §14).
 
@@ -169,14 +179,15 @@ EVALUATION
   run_step2_lightgbm_baseline.py   fold manifest → grouped CV → OOF parquet + metrics
   run_loocv_validation.py          legacy LOOCV (R²/RMSE/bias, POD/FAR/CSI)
 
-PROJECTIONS  (server)
-  downscaling/cordex_extract.py      → {model}_{scenario}.nc at the 516 points
-  cordex_bias_correct.py             EQM vs delos_downscaled_daily.zarr → {model}_bc_{scenario}.nc
-  ba_postprocessing.py               → ba_<var>.csv (ensemble means per period) → plot_ba_data.py
+PROJECTIONS  (server; python -m projections.<script>)
+  cordex_extract          → {model}_{scenario}.nc at the 516 points
+  cordex_bias_correct     EQM vs delos_downscaled_daily.zarr → CORDEX_BC_DIR/{model}_bc_{scenario}.nc
+  ba_postprocessing       → CORDEX_BC_DIR/ba_<var>.csv (ensemble means per period) → plot_ba_data
 
-IMPACTS  (beta)
-  damage_postprocessing.py           daily Zarr → delos_damage_indices.zarr
-  damage_postprocessing_cordex.py    {model}_bc_*.nc → {model}_damage_{scenario}.nc
+IMPACTS  (beta; python -m impacts.<script>)
+  damage_postprocessing          daily Zarr → delos_damage_indices.zarr
+  damage_postprocessing_cordex   CORDEX_BC_DIR/{model}_bc_*.nc → {model}_damage_{scenario}.nc
+  plot_delos_sealevel            DEM → sea-level exposure figure
 ```
 
 ---
@@ -195,12 +206,14 @@ machine paths. Knobs that change results:
 | `EXTREME_SAMPLE_WEIGHT` | 6.0 | Weight on wet days above the wet-day P95 for precipitation p90/p95/p99. |
 | `MONTHLY_LAPSE_RATES` | −4.5 … −6.5 K/km | For `lapse_correction_c`. |
 | `ZONE_DEFINITIONS`, `ZONE_COAST_MAX_KM` = 1.0 (log1p-km), `ZONE_ELEV_MAX_M` = 110 | 4 zones | N-Coastal, S-Coastal, Ridge, Transitional. |
-| `PRECIP_EQM_*` | enabled, ±45 d window, 30 d step, min 30 wet donors, blend 0.6 | The final precipitation estimate (§7). |
+| `PRECIP_OCCURRENCE_MM` | 0.1 | The one wet-day threshold: occurrence model, EQM wet-day correction (reference and CORDEX), wet-day guardrail, freeze-thaw gate. |
+| `PRECIP_EQM_*` | enabled, ±45 d window, 30 d step (13 centres), min 30 wet donors, blend 0.6 | The final precipitation estimate (§7). |
 | `STATION_ARCHIVE_DIR`, `ELEVATION_OVERRIDES_PATH`, `FOLD_MANIFEST_PATH` | under the archive root | The archive is authoritative for overrides. |
 | `CACHE_DIR` | a large drive | Shared CERRA/geo caches (several GB). |
+| `VALIDATION_DIR` | a large drive | Legacy LOOCV outputs. |
 | `N_SPATIAL_FOLDS`, `FOLD_MANIFEST_SEED` | 15, 0 | Read only when the manifest is **built**; an existing manifest is loaded as is. |
 | `STATION_BBOX` | 33–43 N, 11–32 E | **Not applied by default**: the stations in the 2° buffer are wanted as training evidence. |
-| `CORDEX_*` | 7 models; HadGEM2 = 360-day; 5 models carry `hurs` | Server branch. |
+| `CORDEX_*` | 7 models; HadGEM2 = 360-day; 5 models carry `hurs` | Server branch. `CORDEX_BC_DIR` is the one directory of bias-corrected files, for the writer and every reader. |
 | `DAMAGE_*` | Naxian marble, output paths | Beta damage experiment. |
 
 **Author's deployment** (useful when working on that machine): code on `G:\Dilos`
@@ -235,10 +248,9 @@ filtered to the columns present.
   lapse term and no DEM terrain. Those features caused "elevated = drier/calmer"
   artefacts and were deep extrapolation: no training station resembles a 113 m
   hill under 1 km from the sea.
-- **Derived features are computed in three places that must stay identical:**
-  `train.build_training_df`, `predict.predict_delos` and
-  `run_loocv_validation._build_feat_matrix` (`oof.py` reuses
-  `build_training_df`). They are:
+- **Derived features are defined once**, in `train.add_derived_features`, and
+  every path (training, Delos prediction, cross-validation, LOOCV) calls it. They
+  are:
   - month_sin/cos;
   - `delta_elev_m = elevation_m − cerra_elev_m`;
   - `lapse_correction_c = delta_elev_m × lapse[month] / 1000`;
@@ -246,6 +258,15 @@ filtered to the columns present.
   - `wind_terrain_align = u10·dem_eastness + v10·dem_northness`.
 - DEM features exist only inside the Delos DEM extent. Every station falls back
   to neutral values (0; svf = 1), so treat DEM features as weakly identified.
+  `wind_terrain_align` is therefore 0 at every station.
+- **Aspect convention** (`geo_features.aspect_components`, used for both the
+  CERRA orography and the DEM): aspect is the direction a slope faces
+  (downslope); northness = cos(aspect), eastness = sin(aspect); +1 = north- or
+  east-facing; 0 on flat ground. CERRA sea cells (land-sea mask) carry no
+  aspect. Station `cerra_northness` and Delos `dem_northness` therefore mean the
+  same thing in the zone memberships. DEM features are read from the pixel that
+  contains the point (before 28 Nov 2026 the lookup rounded, which picked the
+  neighbouring pixel at 392 of the 516 Delos points).
 
 ---
 
@@ -262,6 +283,8 @@ filtered to the columns present.
     `cerra_northness`, Delos uses `dem_northness`.
   - The prediction is the membership-weighted average of the zone models.
     Files: `{var}_p{10,50,90}_zone{k}.txt`.
+  - Zones 0 and 1 ("N-Coastal", "S-Coastal") are north- and south-facing
+    shorelines in the §5 aspect convention.
 - **Precipitation, wind and gust: one pooled, unweighted model each.** Splitting
   them by zone only added variance on an island this small.
   - Wind and gust: `{var}_p10/p50/p90` plus `{var}_mean` (L2 loss, larger trees).
@@ -270,15 +293,27 @@ filtered to the columns present.
 - 63 boosters in total.
 - Hyperparameters: `_LGB_BASE` (learning rate 0.05, 63 leaves, 500 rounds) and
   `_LGB_MEAN` (127 leaves, 800 rounds).
+  - Training is deterministic (`deterministic=True`, `force_row_wise=True`,
+    `seed=0`): the same data and parameters give the same boosters, so a re-run
+    differs from an earlier one only through its inputs. Runs before 28 Nov 2026
+    were not reproducible. There is no row subsampling: the former
+    `subsample=0.8` never acted (LightGBM bags only with `bagging_freq > 0`) and
+    was removed.
+  - `train_all` writes a feature stamp (`FEATURE_STAMP`: geo cache version,
+    derived-feature version, hash of the feature lists) into the model directory.
+    `predict.load_models` refuses a directory without the current stamp, and a
+    partial retrain (`--vars`) refuses a directory built on other features: after
+    a feature change, retrain every variable.
   - **Gotcha:** `n_estimators` is a LightGBM alias that overrides
     `num_boost_round`, so it is always popped before `lgb.train`.
   - `fast=True` means 20 rounds, for tests and development only.
-- `train_all` deletes a variable's old booster files before writing new ones.
-  The pooled `precip_occ` takes precedence over any legacy precipitation zone
-  models.
-- Post-prediction constraints:
+- `train_all` deletes a variable's old booster files before writing new ones,
+  also when it skips a variable (with a warning), so a stale booster can never be
+  loaded. `predict.load_models` raises on a booster it cannot read.
+- Post-prediction constraints (`predict.apply_constraints`, applied in production
+  and in cross-validation alike):
   - RH clipped to [0, 100], wind and gust ≥ 0;
-  - tmin ≤ tmean ≤ tmax per quantile, by sorting;
+  - tmin and tmax clamped to tmean per quantile (tmin ≤ tmean ≤ tmax);
   - p10 ≤ p50 ≤ p90, by sorting.
 
 ---
@@ -296,7 +331,7 @@ precip_best_eqm  = 0.6 · QM_seasonal(CERRA → obs) + 0.4 · precip_best
 
 - `QM_seasonal` (`bias_correct.fit_seasonal_precip_transfers` +
   `blended_precip_eqm`) is interpolation quantile mapping with a wet-day
-  correction (Gudmundsson et al. 2012).
+  correction (Gudmundsson et al. 2012) at `PRECIP_OCCURRENCE_MM` = 0.1 mm.
 - Transfers are fitted at day-of-year centres every 30 days, from station
   (obs, CERRA) donor pairs within ±45 days. They fall back to the all-season pool
   when fewer than 30 wet donors are available. They are fitted once per donor
@@ -318,6 +353,13 @@ precip_best_eqm  = 0.6 · QM_seasonal(CERRA → obs) + 0.4 · precip_best
 - CERRA `tp` is taken at the 00 Z step and shifted back one day. `fg10` is the
   daily maximum with the 00 Z step assigned to the previous day. Wind direction is
   averaged circularly before u/v are derived (meteorological "from" convention).
+- **Aspect**: northness/eastness follow the facing (downslope) convention of
+  §5, at both scales. Before 28 Nov 2026 the CERRA version assumed rows run
+  southward (they run northward) and averaged longitude steps across the 360→0
+  wrap, and the DEM version returned the upslope direction.
+- `cerra_elev_m` is the mean orography of the cells the CERRA predictors come
+  from: the 16 nearest land cells when the nearest cell is sea. At Delos that is
+  about 98 m, against 2.5 m from the sea block used before 28 Nov 2026.
 - `coast_dist_km` is stored as **raw km**; `similarity.py` applies log1p
   internally. The `fetch_*_km` columns **are** log1p(km), capped at 400 km,
   ignoring coast within 6.5 km (Delos itself; this excludes neighbouring Rhenia).
@@ -348,8 +390,8 @@ precip_best_eqm  = 0.6 · QM_seasonal(CERRA → obs) + 0.4 · precip_best
    comes from out-of-fold predictions.**
 4. **CERRA is a predictor, never truth.** Gridded products are never called
    observations.
-5. **Feature derivation stays identical** across training, prediction and
-   validation (§5).
+5. **Feature derivation is defined once** (`train.add_derived_features`) and
+   used by training, prediction and validation (§5).
 6. **Large caches, checkpoints and OOF arrays go on a data drive**, not the code
    drive.
 7. **No credentials in tracked files. Licensed provider data never enters this
@@ -371,8 +413,9 @@ python run_pipeline_cerra_downscaling.py [--vars tmean precip ...]   # train + p
 python post_processing_cerra_downscaling.py --both                   # daily Zarr + maps
 python run_step2_lightgbm_baseline.py                                # Step 2A (~30–35 h)
 python -m downscaling.fold_sizing --folds 5 10 15 20                 # re-derive the fold count
-python damage_postprocessing.py                                      # beta damage indices
-pytest downscaling/tests tests -q                                    # 208 tests, ~2 min
+python -m impacts.damage_postprocessing                              # beta damage indices
+python -m projections.cordex_bias_correct                            # server: EQM of CORDEX
+pytest -q                                                            # 372 tests, ~3.5 min
 ```
 
 Runtime notes (6-core i5, 64 GB RAM):
@@ -383,24 +426,30 @@ Runtime notes (6-core i5, 64 GB RAM):
 - `run_grouped_cv` checkpoints every fold: a `TRAINED` marker plus
   `oof.parquet`. After a crash, rerunning the same command reuses finished folds
   and retrains the interrupted one. **Move an old output directory aside before a
-  fresh run**, or its markers will be reused.
+  fresh run**; checkpoints built on other features are refused (feature stamp,
+  §6).
 
 Test notes:
 
-- Tests are gitignored.
-- `test_archive_ingest.py` needs the `station_archive` package.
-- `test_geo_features.py` needs the S2Coast shapefile.
-- `test_wind_direction_pipeline.py::test_wind_direction_folder_present` needs
-  local CERRA data.
+- `pytest.ini` sets the path and the four test folders (`downscaling/tests`,
+  `impacts/tests`, `projections/tests`, `tests`).
+- Tests that need local data skip when it is absent:
+  - `test_archive_ingest.py` needs the `station_archive` package;
+  - `test_geo_features.py` needs the S2Coast shapefile;
+  - `test_wind_direction_pipeline.py::test_wind_direction_folder_present` needs
+    local CERRA data.
 
-After every archive rebuild:
+Caches: moved stations need no manual check, because the cache recomputes any
+id whose coordinates changed. The first run after 28 Nov 2026 recomputes every
+geo feature (the geo cache is versioned, `geo_<kind>_v3.parquet`, because the
+aspect, sea-cell, DEM-pixel and `cerra_elev_m` fixes change them) and needs a
+full retrain (every existing model directory lacks the feature stamp). It adopts
+the coordinates of an old CERRA cache once, with a warning.
 
-1. Compare archive station coordinates with `CACHE_DIR/geo_stations.parquet`;
-   the cache does not detect moved stations (§15).
-2. Check the fold manifest. `run_step2_lightgbm_baseline.py` stops if the
-   manifest's station set no longer matches the archive. Either rebuild it
-   (delete the file) or mark data-less stations `no_1985_2005_coverage` to keep
-   the split comparable.
+After every archive rebuild, check the fold manifest.
+`run_step2_lightgbm_baseline.py` stops if the manifest's station set no longer
+matches the archive. Either rebuild it (delete the file) or mark data-less
+stations `no_1985_2005_coverage` to keep the split comparable.
 
 ---
 
@@ -431,8 +480,10 @@ After every archive rebuild:
   folds double as the leave-region-out test.
 - **Procedure.** For each fold:
   - train on all other folds;
-  - predict the held-out stations with each station's own zone membership;
+  - predict the held-out stations with each station's own zone membership,
+    through the same `predict.predict_rows` and constraints as production;
   - add `precip_best_eqm` with training-fold QM donors.
+  - A fold with no training or no test rows stops the run.
 - **Scoring** (`metrics.py`).
   - Core metrics: MAE, RMSE, mean bias, deseasonalised Spearman ρ (each
     station's monthly means removed) and the predicted/observed variability ratio.
@@ -452,7 +503,8 @@ After every archive rebuild:
 
 When the archive changes, re-run with the **same fold manifest**. Mark stations
 that lost all data `no_1985_2005_coverage`; a KMeans rebuild would move other
-stations between folds. Then report three views:
+stations between folds. Training is deterministic (§6), so the retraining effect
+below carries no run-to-run noise. Then report three views:
 
 1. each run's own headline metrics;
 2. old vs new model on the rows whose observation is identical in both runs,
@@ -474,13 +526,40 @@ directory). Their logic is the three views above.
 - a nearest-cell CERRA baseline.
 
 It was written for 126 GSOD stations. Phase 3 scores only files of current
-archive stations.
+archive stations. Since 28 Nov 2026 it uses the same code as §11.1:
+
+- features from `train.build_training_df`, predictions from `oof.predict_oof`,
+  so the scores are of the constrained production estimator;
+- the held-out station's suspected duplicate partners (the pairs the fold
+  manifest pins together) are kept out of its training set;
+- the station snapshot is rebuilt when a station's coordinates or elevation
+  differ from the canonical table;
+- every index (means, totals, threshold counts, aridity, contingency events)
+  pairs observation, prediction and CERRA on the days where all three exist; a
+  period with no such day is missing, never 0. Gust, which GSOD reports only on
+  gusty days, is the index this changes most;
+- `precip_best_eqm` blends cubic-interpolated CERRA (column
+  `cerra_precip_cubic`), as production does; the nearest-cell `cerra_*`
+  columns are only the baseline. Phase 2 files written before 28 Nov 2026 lack
+  that column and must be regenerated (`LOOCV_OVERWRITE`,
+  `ENV_LOOCV_OVERWRITE` in `validation_config.py`).
 
 ---
 
 ## 12. Results
 
-### 12.1 Current benchmark (Step 2A, 18 Oct 2026, 16 Oct archive)
+> **Pre-fix results.** Every number in §12 was produced before the code fixes of
+> 28 Nov 2026 (§17) and must be re-run (§15). The fixes that move them:
+> - the CERRA aspect sign and east-west scale, and sea-cell noise in it (231
+>   coastal stations): station and Delos zone memberships were mirrored N↔S;
+> - the DEM pixel lookup (392 of 516 Delos points read the neighbouring pixel);
+> - `cerra_elev_m` now comes from the predictor cells (Delos: 2.5 → ~98 m),
+>   which shifts `delta_elev_m` and `lapse_correction_c`;
+> - cross-validation now scores the constrained production estimator.
+>
+> Treat the tables as the record of the 18 Oct state, not as the current skill.
+
+### 12.1 Benchmark of 18 Oct 2026 (Step 2A, 16 Oct archive; pre-fix)
 
 Expanded-data LightGBM, 15 spatial folds, 1,168 stations, 3,265,603 out-of-fold
 station-days. Station-weighted; CERRA is scored on the same rows.
@@ -591,7 +670,7 @@ stations. CSI = H/(H+M+F); frequency bias = forecast events / observed events.
 - About six in seven 50 mm days are missed by every estimate.
 - The model-only hurdle mean cannot represent heavy days.
 
-### 12.4 The Delos reference climate (1985–2005 island means)
+### 12.4 The Delos reference climate (1985–2005 island means; pre-fix)
 
 | Variable | 4 Oct reference | 17 Oct reference (current) |
 |---|---:|---:|
@@ -627,22 +706,40 @@ Two points to watch:
 
 ## 13. Projection branch (CORDEX, EQM)
 
-- **`cordex_bias_correct.py`.** Per model, variable and native-calendar
-  day-of-year:
+- **`projections/cordex_bias_correct.py`.** Per model, variable and
+  native-calendar day-of-year:
   - EQM with 250 quantiles over a ±15-day window;
   - the truth is `delos_downscaled_daily.zarr` 1985–2005;
-  - precipitation uses the wet-day correction (0.1 mm);
+  - precipitation uses the wet-day correction (`PRECIP_OCCURRENCE_MM`, 0.1 mm);
   - values outside the calibrated range get a mean delta;
   - corrections are applied to the exact day-of-year of historical, RCP4.5 and
     RCP8.5;
   - post-constraints: precipitation and wind ≥ 0, RH in [0, 100], temperature
     ordering;
-  - gust is not bias-corrected (CORDEX has no gust).
-- **`ba_postprocessing.py`.** Per-member statistics over complete years (≥ 340
-  days, which drops HadGEM2 RCP4.5 2099), then an equal-weight ensemble mean.
+  - gust is not bias-corrected (CORDEX has no gust);
+  - output goes to `CORDEX_BC_DIR`, and every variable records the reference it
+    was fitted against (attribute `bc_reference`: Zarr path and the newest
+    modification time of any file in the store);
+  - `--var` updates only the named variables of existing output files, refuses
+    to start a new one or to name a variable the inputs lack, and re-applies the
+    temperature ordering against the stored members (so it may rewrite a stored
+    tmin or tmax); readers warn when one file mixes references;
+  - a failed or missing model is reported and the run exits non-zero
+    (`projections/run_log.py`), also when a low-disk check stops the batch;
+    logs (UTF-8) go to `projections/logs`.
+- **`projections/ba_postprocessing.py`.** Per-member statistics over complete
+  years (`bias_correct.complete_years`: at least 340/360 of the calendar's year,
+  i.e. 340 days of 360 or 345 of 365, which drops HadGEM2 RCP4.5 2099), then an equal-weight ensemble mean, written as `ba_<var>.csv` next to
+  the input files.
   - Periods: 1985–2005, 2041–60, 2061–80, 2081–2100.
-  - Indices: annual means and sums, threshold-day counts, R99p (the member's own
-    historical wet-day P99), and the Thornthwaite aridity index P/PET.
+  - Indices: annual means and sums, threshold-day counts, `r99p_days` (days above
+    the member's own historical wet-day P99; ETCCDI's R99p is a total, hence the
+    name), and the Thornthwaite aridity index P/PET.
+  - Thornthwaite PET includes the day-length and month-length factor
+    (L/12)(N/30), with daylight hours from FAO-56 (30-day months in 360-day
+    calendars). The heat index is computed per year. Before 28 Nov 2026 the
+    factor was missing, which made annual PET about 7 % too low at Delos and the
+    aridity index too high.
 - **CORDEX models:**
 
 | GCM | RCM | Calendar |
@@ -656,7 +753,7 @@ Two points to watch:
 | ICHEC-EC-EARTH | DMI-HIRHAM5 | Gregorian |
 
 - **The projections still use the June 2026 reference.** They must be re-run
-  against the current `delos_downscaled_daily.zarr` (§15).
+  against a regenerated `delos_downscaled_daily.zarr` (§15).
 
 ---
 
@@ -669,9 +766,10 @@ an absolute prediction of stone loss.
 
 **Target.** Open-air **marble** (temples, columns, blocks, statuary).
 
-- Delos marble is mixed: five local quarries plus imported Parian, Naxian, Tinian
-  and Pentelic marble (isotopic provenance study, Vettor et al. 2021,
-  *Archaeometry*).
+- Delos marble is mixed, local and imported. Provenance work on the site
+  includes a portable-XRF geochemistry study (Vettor et al. 2021,
+  *Archaeometry*). The list of source quarries behind the material constants
+  below has not been re-checked against a source.
 - Out of scope: granite/gneiss masonry (chemically inert to these mechanisms),
   roofed mosaics and museum-held objects.
 - Outputs cover the whole 516-point grid; at ~5 km² no monument mask is applied.
@@ -681,8 +779,8 @@ kept separate with no blended score):
 
 | Index | Definition | Basis |
 |---|---|---|
-| `carbonate_recession` | Lipfert (1989) clean-rain ("karst") term: **Lv = 18.8 µm of recession per metre of precipitation**. No SO₂/acid-rain term (Delos is far from pollution sources) and no temperature/CO₂ correction (no sourced equation). | Lipfert 1989; the karst term dominates in low-pollution settings (Heritage 7(6):154, 2024) |
-| `freeze_thaw_cycles` | days with tmin < 0 ≤ tmax and same-day precipitation > 0 | Grossi & Brimblecombe 2007 |
+| `carbonate_recession` | Lipfert (1989) clean-rain ("karst") term: **Lv = 18.8 µm of recession per metre of precipitation**. No SO₂/acid-rain term (Delos is far from pollution sources) and no temperature/CO₂ correction (no sourced equation). | Lipfert 1989; the coefficient as reported by Coletti (2024), *Heritage* 7(6) |
+| `freeze_thaw_cycles` | days with tmin < 0 ≤ tmax and same-day precipitation > `PRECIP_OCCURRENCE_MM` (0.1 mm) | Grossi, Brimblecombe & Harris 2007 |
 | `salt_crystallization_cycles` | downward crossings of the halite deliquescence point, RH 75.5 % | Noah's Ark project (Sabbioni, Cassar & Brimblecombe 2010) |
 
 Material constants:
@@ -693,15 +791,24 @@ Material constants:
 - Both are **metadata only**: no sourced formula maps porosity or grain size to a
   recession-rate multiplier.
 
-Scripts:
+Scripts (`python -m impacts.<script>`):
 
-- `damage_postprocessing.py` reads the daily Zarr and writes
-  `delos_damage_indices.zarr` (annual and cumulative values per point).
-- `damage_postprocessing_cordex.py` reads `{model}_bc_{scenario}.nc` and writes
-  `{model}_damage_{scenario}.nc`.
+- `damage_postprocessing` reads the daily Zarr and writes
+  `delos_damage_indices.zarr` (annual and cumulative values per point; units
+  `mm year-1`, `mm`, `year-1`).
+- `damage_postprocessing_cordex` reads `CORDEX_BC_DIR/{model}_bc_{scenario}.nc`
+  and writes `{model}_damage_{scenario}.nc`, over complete years only. It reports
+  every missing model, and any file without a complete year, and exits non-zero.
+- Both compute through `damage_functions.compute_damage_indices`. A point-year
+  with any missing input day is missing for every index, and an unknown
+  `DAMAGE_MARBLE` raises.
 
 **Preliminary results** (run on the June 2026 reference and its CORDEX bias
-correction):
+correction, before the fixes of 28 Nov 2026). Two of those fixes change these
+numbers. On the reference, the old "precipitation > 0" gate never fired, because
+the blend is never exactly 0, whereas bias-corrected CORDEX dry days are exactly
+0, so the two rows applied different gates. The CORDEX 2041–2100 rows also
+included the partial HadGEM2 2099 year.
 
 | | Recession (mm/yr) | Freeze-thaw (cycles/yr) | Salt crystallization (cycles/yr) |
 |---|---:|---:|---:|
@@ -733,17 +840,17 @@ Next step: regenerate on the current reference and the re-run CORDEX branch.
 
 ---
 
-## 15. Known defects and open work (18 Oct 2026)
+## 15. Known defects and open work (28 Nov 2026)
 
 | Issue | What to do |
 |---|---|
-| **Downstream products predate the current reference.** CORDEX bias correction and the damage indices still use the June 2026 reference. The reference was regenerated on 4 Oct and again on 17 Oct. | Re-run `cordex_bias_correct.py` on the server with the current `delos_downscaled_daily.zarr`, then the damage indices. |
+| **Every result predates the code fixes of 28 Nov 2026** (§17): the reference (§12.4), Step 2A (§12.1–12.3), the CORDEX bias correction and the damage indices (§14). The projections and damage indices are older still (June 2026 reference). | In order: `python run_pipeline_cerra_downscaling.py` and `python post_processing_cerra_downscaling.py --both` (~4 h; back up `downscaling/output` first); `python run_step2_lightgbm_baseline.py` into a fresh output directory (~30–35 h); on the server `python -m projections.cordex_extract` (it shares the CERRA patch code that changed), `python -m projections.cordex_bias_correct`, `python -m projections.ba_postprocessing`; then `python -m impacts.damage_postprocessing` and `python -m impacts.damage_postprocessing_cordex`. Rewrite §12 and §14 from the new outputs. |
 | **Precipitation rains on too many days** (production blend +27 % wet days) and undercounts heavy days (−28 % at 20 mm, −43 % at 50 mm). | Candidates: a stricter occurrence threshold on the blend, an occurrence-preserving QM, or Step 2B/2C models. Validate with §12.3. |
 | **Pooled precipitation QM inflates island extremes.** Donors are every station in the domain, so a large CERRA value at Delos maps to the regional observed tail. Example (4 Oct reference): Delos on 2003-02-17 got 203 mm (CERRA 90 mm) while Naxos (34 km) observed 21 mm. | Restrict the donor pool by similarity or distance, or cap QM at the CERRA range of nearby donors; validate on `precip_eqm` extremes. |
 | **LightGBM overpredicts the Sicilian agrometeorological network's gust** by ≈ 5 m/s (22 masts, all in fold 13). The archive QC judged the series sound: GSOD reports a gust only on gusty days, and on matched days the network is 0.94 of the reference. | A sampling mismatch inside the training data. Address in Step 2B/2C, or with a reporting-regime feature. |
-| **The id-keyed cache does not notice a moved station.** `cache.py` keys rows by id only. A station whose coordinates change in an archive rebuild keeps its old CERRA/geo features (on the 16 Oct archive, `c3s_land:GR000167460` moved 6.2 km and was fixed by hand). | Store lat/lon per id and recompute ids whose coordinates changed. |
 | **Wind, gust and RH do not beat raw CERRA.** | Steps 2B/2C (§16). |
-| The README's legacy LOOCV description refers to 126-station-era numbers. | Re-run validation on the archive if the legacy path is still wanted. |
+| **An old CERRA cache is trusted once.** The coordinate record is new, so on its first read the cache adopts the caller's coordinates for every id it already holds. | If a station may have moved since the cache was built, delete its rows (or the cache) before the re-run. |
+| **The sea-level figure's 0.8 m rise has no confirmed source.** It was labelled the "IPCC RCP4.5 median for 2100"; AR5 gives about 0.5 m for RCP4.5 by 2100. | Choose and cite a scenario value. |
 
 ---
 
@@ -763,7 +870,7 @@ versioned source snapshots
   → QDM / ISIMIP3BASD-adjusted CORDEX projections        [Step 4]  not started
 ```
 
-| Step | Status (18 Oct 2026) |
+| Step | Status (28 Nov 2026) |
 |---|---|
 | 1. Station archive | **Done** (in `station-archive`). Current build 16 Oct 2026: 1,546 canonical stations, 1,203 with 1985–2005 data, 9,503,860 daily values, 2.1 % same-station fallbacks, 0 values adjusted. E-OBS as a gridded comparator is out of scope. |
 | 2A. Expanded-data LightGBM under grouped spatial CV | **Done** (§12). The exit criterion is met for temperature and partly for precipitation. |
@@ -894,6 +1001,7 @@ support here.
 | 2026-10-06 | Step 2A on the 27 Sep archive. Per-fold checkpoint/resume added after a power loss. |
 | 2026-10-16 | Archive climatology screen; 78 records excluded by reviewer decision. |
 | 2026-10-17/18 | Reference regenerated; Step 2A re-scored on the same folds (§12.2); heavy-precipitation event scores (§12.3). One crash mid-run, recovered by resume. |
+| 2026-11-28 | Repository restructured: `projections/` (CORDEX chain, incl. `cordex_extract` from `downscaling/`) and `impacts/` (damage indices, sea-level figure); tests tracked. Fixed: CERRA aspect sign and east-west scale and the DEM aspect convention; `cerra_elev_m` from the predictor cells; CV scores the constrained production estimator; silent skips (model loading, stale boosters, empty folds, missing CERRA files, failed downloads, failed CORDEX models) now raise or exit non-zero; cache detects moved stations and new columns; LOOCV precipitation masking and cubic CERRA in its blend; freeze-thaw gate at 0.1 mm; partial CORDEX years dropped; Thornthwaite day-length factor; `--var` provenance. Derived features, prediction, variable sets, map helpers and CORDEX run loops each defined once. `requirements.txt` gains `pyarrow` and pins `zarr<3`. CITATIONS.md re-verified (about half the entries corrected). All results flagged pre-fix. |
 
 ---
 
@@ -909,18 +1017,25 @@ support here.
   climate downscaling. *GMD* 15, 251–268.
 - Gorishniy Y. et al. (2025). TabM: advancing tabular deep learning with
   parameter-efficient ensembling. ICLR 2025.
-- Baño-Medina J. et al. (2022). DeepESD climate projections for CORDEX. *GMD* 15.
+- Baño-Medina J. et al. (2022). Downscaling multi-model climate projection
+  ensembles with deep learning (DeepESD): contribution to CORDEX EUR-44. *GMD* 15,
+  6747–6758.
 - Alexandersson H. (1986). A homogeneity test applied to precipitation data.
   *J. Climatology* 6, 661–675.
-- Lipfert F. W. (1989). Clean-rain (karst) recession coefficient for carbonate
-  stone, as used in the UN/ECE ICP Materials dose-response literature.
-- Grossi C. M., Brimblecombe P. et al. (2007). Predicting long term freeze-thaw
-  risks on Europe built heritage. *Sci. Total Environ.* 377, 273–281.
-- Sabbioni C., Cassar M., Brimblecombe P. (2010). *Global Climate Change Impact
-  on Built Heritage and Cultural Landscapes.*
+- Lipfert F. W. (1989). Atmospheric damage to calcareous stones: comparison and
+  reconciliation of recent experimental findings. *Atmos. Environ.* 23,
+  415–429.
+- Grossi C. M., Brimblecombe P., Harris I. (2007). Predicting long term
+  freeze–thaw risks on Europe built heritage and archaeological sites in a
+  changing climate. *Sci. Total Environ.* 377, 273–281.
+- Sabbioni C., Brimblecombe P., Cassar M. (eds) (2010). *The Atlas of Climate
+  Change Impact on European Cultural Heritage.* Anthem Press.
 - Thornthwaite C. W. (1948). An approach toward a rational classification of
   climate. *Geogr. Rev.* 38, 55–94.
+- Allen R. G. et al. (1998). *Crop Evapotranspiration.* FAO Irrigation and
+  Drainage Paper 56 (daylight hours for the Thornthwaite correction).
 - Data: CERRA (Copernicus C3S), CORDEX EUR-11 (ESGF), ECA&D, GHCN-Daily, NOAA
   GSOD, S2Coast-2023, Mapzen/AWS Terrain Tiles.
 
-Further sources consulted for the pipeline design are listed in `CITATIONS.md`.
+`CITATIONS.md` lists further sources, each checked on 28 Nov 2026 against its
+abstract or full text, with what it shows and what it is used for here.

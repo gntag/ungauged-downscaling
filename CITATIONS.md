@@ -1,310 +1,421 @@
-# Research Citations
+# Research citations
 
-Sources consulted during the design and improvement of the Delos statistical
-climate downscaling pipeline.
+Sources behind the design of the Delos downscaling pipeline, grouped by the part of
+the method they inform. AGENTS.md §18 lists the key references; this file is the
+longer list.
 
----
-
-## Terrain-based temperature downscaling
-
-**TopoSCALE v1.0 — Downscaling gridded climate data in complex terrain**
-Fiddes J. & Gruber S. (2014). *Geoscientific Model Development*, 7, 387–405.
-https://gmd.copernicus.org/articles/7/387/2014/
-
-Rationale for delta-elevation correction, sky view factor, and patch-based
-pressure-level interpolation as core terrain predictors. Primary reference
-for Propositions 1, 2, 7.
+**How the entries were checked (28 Nov 2026).** Bibliographic fields were checked
+against Crossref metadata. Each "Shows" line paraphrases the source's abstract, or
+its full text where that was read; the bracket at the end says which. "Used here
+for" names the feature or step in this repository that the source informs. Where a
+source turned out not to support the use it was originally cited for, the entry
+says so. Nothing in this file is a verbatim quotation.
 
 ---
 
-**TopoCLIM: Rapid topography-based downscaling of regional climate model output v1.1**
-Filhol S. et al. (2022). *Geoscientific Model Development*, 15, 1753–1768.
-https://gmd.copernicus.org/articles/15/1753/2022/
+## Terrain and elevation correction of temperature
 
-Extends TopoSCALE to CORDEX RCM output with quantile mapping. Shows that
-without delta-elevation correction, quantile models consistently over-predict
-temperatures at ridges and under-predict in basins. Reference for Propositions 1, 2.
+**Fiddes J., Gruber S. (2014).** TopoSCALE v.1.0: downscaling gridded climate data in
+complex terrain. *Geoscientific Model Development* 7(1), 387–405.
+https://doi.org/10.5194/gmd-7-387-2014
 
----
+- Shows: interpolating pressure-level fields to the sub-grid elevation, with a
+  topographic correction of shortwave radiation, improves on the grid-cell value in
+  mountain terrain. [abstract]
+- Used here for: the elevation-difference predictors `delta_elev_m` and
+  `lapse_correction_c`. The sky-view factor (`svf`) is not part of this paper's
+  abstract.
 
-**TopoPyScale: A Python Package for Hillslope Climate Downscaling**
-Filhol S. et al. (2023). *Journal of Open Source Software*.
-https://pypi.org/project/TopoPyScale/
+**Fiddes J., Aalstad K., Lehning M. (2022).** TopoCLIM: rapid topography-based
+downscaling of regional climate model output in complex terrain v1.1. *Geoscientific
+Model Development* 15(4), 1753–1768. https://doi.org/10.5194/gmd-15-1753-2022
 
-Python implementation of TopoSCALE terrain parameters (SVF, slope, aspect,
-horizon angles). Reference for Proposition 7 (SVF).
+- Shows: CORDEX output can be quantile-mapped against TopoSCALE-downscaled
+  reanalysis to give point-scale projections in complex terrain. [first part of full
+  text]
+- Used here for: context for bias-adjusting CORDEX against a downscaled reference
+  (§13).
 
----
+**Filhol S., Fiddes J., Aalstad K. (2023).** TopoPyScale: a Python package for
+hillslope climate downscaling. *Journal of Open Source Software* 8(86), 5059.
+https://doi.org/10.21105/joss.05059
 
-**Environmental Lapse Rate for High-Resolution Land Surface Downscaling: An Application to ERA5**
-Dutra E. et al. (2020). *Earth and Space Science*, 7(5).
-https://agupubs.onlinelibrary.wiley.com/doi/full/10.1029/2019ea000984
+- Shows: a Python implementation of the TopoSCALE terrain parameters. [metadata only]
+- Used here for: the definitions of the DEM terrain features (`svf`,
+  `dem_slope_deg`, aspect).
 
-Derives spatially and temporally variable ELR from ERA5 pressure-level columns.
-Shows seasonal ELR range of −4 to −7 K/km in Europe; constant MALR is a poor
-substitute for coastal and insular climates. Reference for Proposition 2.
+**Dutra E. et al. (2020).** Environmental lapse rate for high-resolution land surface
+downscaling: an application to ERA5. *Earth and Space Science* 7(5), e2019EA000984.
+https://doi.org/10.1029/2019EA000984
 
----
+- Shows: over the western United States the observed environmental lapse rate is
+  about −4.5 K/km rather than the standard −6.5 K/km. A lapse rate derived from ERA5
+  profiles improves on a constant one, but large systematic biases limit the gain.
+  [abstract]
+- Used here for: support for monthly rather than constant lapse rates
+  (`MONTHLY_LAPSE_RATES`). It gives no European range and does not discuss coastal or
+  insular climates.
 
-**A Physically Based Algorithm for Downscaling Temperature in Complex Terrain**
-Blandford T.R. et al. (2008). *Journal of Applied Meteorology and Climatology*, 57(8), 1907–1922.
-https://journals.ametsoc.org/jamc/article/57/8/1907/68330/
+**Blandford T.R. et al. (2008).** Seasonal and synoptic variations in near-surface air
+temperature lapse rates in a mountainous basin. *Journal of Applied Meteorology and
+Climatology* 47(1), 249–261. https://doi.org/10.1175/2007JAMC1565.1
 
-Demonstrates that locally estimated monthly lapse rates reduce RMSE 15–40%
-over fixed −6.5 K/km in complex terrain. Reference for Proposition 2.
+- Shows: the standard −6.5 °C/km suits daily maximum temperature only, and often
+  grossly overestimates minimum and mean temperature lapse rates. Monthly lapse rates
+  are a practical improvement. [abstract]
+- Used here for: monthly lapse rates in `lapse_correction_c`.
 
----
-
-**Topographic Visualization of Near-surface Temperatures for Improved Lapse Rate Estimation**
-(2024). *arXiv*, 2406.11894.
+**Höhlein K., Hewson T., Westermann R. (2024).** Topographic visualization of
+near-surface temperatures for improved lapse rate estimation. arXiv:2406.11894.
 https://arxiv.org/abs/2406.11894
 
-Topographic features for improving lapse-rate estimation; discussion of
-uncertainties from unresolved topography.
+- Shows: fixed lapse rates fail where the model grid does not resolve the terrain,
+  and an adaptive estimation scheme is proposed. [abstract]
+- Used here for: context for treating the elevation correction as uncertain.
+
+**Praskievicz S. (2018).** Downscaling climate-model output in mountainous terrain using
+local topographic lapse rates for hydrologic modeling of climate-change impacts.
+*Physical Geography* 39(2), 99–117. https://doi.org/10.1080/02723646.2017.1378555
+
+- Shows: monthly local lapse rates derived from PRISM, compared with a statistically
+  downscaled product (LOCA). [metadata and search snippet]
+- Used here for: context for monthly lapse rates. The file previously linked a
+  ResearchGate page whose identity with this paper could not be confirmed.
 
 ---
 
-**Downscaling climate-model output in mountainous terrain using local topographic lapse rates**
-(ResearchGate, 2008).
-https://www.researchgate.net/publication/319891103
+## Coastal influence, fetch and wind exposure
 
-Application of local topographic lapse rates for hydrologic impact modelling.
+**Daly C., Helmer E.H., Quiñones M. (2003).** Mapping the climate of Puerto Rico, Vieques
+and Culebra. *International Journal of Climatology* 23(11), 1359–1381.
+https://doi.org/10.1002/joc.937
 
----
+- Shows: the PRISM coastal-advection model traces the cost-optimal path of marine air
+  inland. PRISM greatly beats a −6.5 °C/km method for January minimum temperature,
+  and only slightly for July maximum temperature. [full text]
+- Used here for: the rationale for coast-distance and directional-fetch predictors
+  (`coast_dist_km`, `fetch_*_km`) on an island.
 
-## Coastal and sea-breeze effects
+**Daly C., Taylor G.H., Gibson W.P. (1997).** The PRISM approach to mapping
+precipitation and temperature. *Proc. 10th AMS Conference on Applied Climatology*,
+Reno, 10–12. https://prism.oregonstate.edu/pubs/link/1997_daly-etal_conf-appl-climat.pdf
 
-**Knowledge-based and Physiographic Weighting Functions for Climate Mapping**
-Daly C. et al. (2003). *International Journal of Climatology*, 23, 1359–1381.
-https://data.fs.usda.gov/research/pubs/iitf/ja_iitf_2003_daly001.pdf
+- Shows: PRISM weights stations by coastal proximity (shortest distance only),
+  topographic facet and vertical layer (inversions and the boundary layer). [full
+  text]
+- Used here for: the physiographic similarity weighting of donor stations
+  (`similarity.py`).
 
-Describes the PRISM coastal-influence trajectory model: cost-benefit path
-analysis along prevailing winds, finding optimal path marine air takes from
-the coast. Shows physiographic weighting (elevation, coastal proximity, aspect,
-topographic position) captures the majority of temperature residuals that
-elevation alone misses. Reference for Propositions 3, 5.
+**Drobinski P. et al. (2018).** North-western Mediterranean sea-breeze circulation in a
+regional climate system model. *Climate Dynamics* 51(3), 1077–1093.
+https://doi.org/10.1007/s00382-017-3595-z
 
----
+- Shows: a 20 km coupled WRF–NEMO regional model reproduces the intensity, direction
+  and inland penetration of the sea breeze. [search snippet and metadata]
+- Used here for: context only. CERRA resolves the regional circulation, and the
+  island's fetch features add the local exposure.
 
-**The PRISM Approach to Mapping Precipitation and Temperature**
-Daly C., Neilson R.P. & Phillips D.L. (1997). *Applied Climatology Conference Proceedings*.
-https://prism.oregonstate.edu/pubs/link/1997_daly-etal_conf-appl-climat.pdf
+**Mason L.A., Riseng C.M., Layman A.J., Jensen R. (2018).** Effective fetch and relative
+exposure index maps for the Laurentian Great Lakes. *Scientific Data* 5, 180295.
+https://doi.org/10.1038/sdata.2018.295
 
-Foundational PRISM paper; describes coast-distance, aspect, topographic-position
-weighting functions. Reference for Propositions 3, 5, 6.
+- Shows: fetch computed in 36 directions, each the mean of 9 radials, then weighted
+  by wind-direction frequency into an exposure index. [full page]
+- Used here for: the directional open-water distances `fetch_*_km` (8 directions,
+  log1p, capped at 400 km).
 
----
+**Raymond C., Mankin J.S. (2019).** Assessing present and future coastal moderation of
+extreme heat in the eastern United States. *Environmental Research Letters* 14(11),
+114002. https://doi.org/10.1088/1748-9326/ab495d
 
-**North-western Mediterranean sea-breeze circulation in a regional climate system model**
-Lebeaupin Brossier C. et al. (2018). *Climate Dynamics*, 51, 1517–1538.
-https://link.springer.com/article/10.1007/s00382-017-3595-z
+- Shows: on extreme-heat days coasts are about 2–4 °C cooler than sites 60 km inland,
+  and climate models underestimate this coastal cooling by 50–75 %. [abstract]
+- Used here for: the rationale for coast-distance predictors. The paper does not
+  discuss fetch or directional shelter.
 
-Documents sea-breeze signatures in regional climate models; confirms that sea-breeze
-cooling requires directional fetch or explicit dynamics to be reproduced statistically.
+**Winstral A., Jonas T., Helbig N. (2017).** Statistical downscaling of gridded wind
+speed data using local topography. *Journal of Hydrometeorology* 18(2), 335–348.
+https://doi.org/10.1175/JHM-D-16-0054.1
 
----
-
-**Effective Fetch and Relative Exposure Index Maps for the Laurentian Great Lakes**
-Rao Y.R. et al. (2018). *PLOS ONE* / PMC.
-https://pmc.ncbi.nlm.nih.gov/articles/PMC6298251/
-
-Defines effective fetch as weighted sum of open-water distances in multiple compass
-directions, weighted by cos(angle) relative to prevailing wind. Reference for
-Proposition 3 (directional fetch implementation).
-
----
-
-**Assessing present and future coastal moderation of extreme heat in the Eastern United States**
-(2019). *Environmental Research Letters*.
-https://iopscience.iop.org/article/10.1088/1748-9326/ab495d
-
-Quantifies marine cooling as a function of coastal distance and fetch; confirms
-straight-line coast distance misses directional shelter effects by 1–3 °C in summer.
-
----
-
-**Statistical Downscaling of Gridded Wind Speed Data Using Local Topography**
-Liston G.E. & Sturm M. (2017). *Journal of Hydrometeorology*, 18(2), 335–356.
-https://journals.ametsoc.org/jhm/article/18/2/335/69671/
-
-Wind downscaling with topographic exposure (Sx index) and directional shelter as
-predictors. Reference for Propositions 4, 5.
+- Shows: wind-exposure metrics from a 25 m DEM separate high-, moderate- and low-wind
+  sites. Adjusting forecast distributions with them reduces bias across elevations
+  and exposures. [abstract]
+- Used here for: `wind_terrain_align` and the exposure features in the wind and gust
+  sets.
 
 ---
 
 ## Topographic position and cold-air pooling
 
-**Frequent and Strong Cold-Air Pooling Drives Temperate Forest Composition**
-Holden Z.A. et al. (2011). *PMC / Global Change Biology*.
-https://www.ncbi.nlm.nih.gov/pmc/articles/PMC10985370/
+**Pastore M.A. et al. (2024).** Frequent and strong cold-air pooling drives temperate
+forest composition. *Ecology and Evolution* 14(4), e11126.
+https://doi.org/10.1002/ece3.11126
 
-Shows TPI is the strongest predictor of cold-pool occurrence; negative TPI (valley)
-strongly predicts temperature inversions; positive TPI (ridge) is warmer at night.
-Reference for Proposition 6.
+- Shows: cold-air pooling occurred in 19–43 % of seasons across 48 New England plots,
+  sometimes most often in daytime, and reversed the elevational order of conifers.
+  [full text]
+- Used here for: context for `tpi_500m` and `tpi_2000m`. The paper does not use TPI.
 
----
+**John A., Olden J.D., Oldfather M.F., Kling M.M., Ackerly D.D. (2024).** Topography
+influences diurnal and seasonal microclimate fluctuations in hilly terrain environments of
+coastal California. *PLoS ONE* 19(3), e0300378. https://doi.org/10.1371/journal.pone.0300378
 
-**Topography Influences Diurnal and Seasonal Microclimate in Hilly Coastal California**
-(2024). *PMC*.
-https://pmc.ncbi.nlm.nih.gov/articles/PMC10980203/
-
-Elevation and hillslope position as primary drivers of daily temperature variation
-near the coast; cold-air pooling conditions in convergent environments. Reference
-for Proposition 6.
-
----
-
-## Machine learning downscaling with terrain features
-
-**Machine Learning Framework for High-Resolution Air Temperature Downscaling Using LiDAR-Derived Urban Morphological Features**
-(2024). *arXiv*, 2409.02120.
-https://arxiv.org/pdf/2409.02120
-
-LightGBM with topographic indices (slope, aspect, elevation gradient, surface roughness)
-achieves RMSE of 0.352 K for air temperature downscaling.
+- Shows: elevation is the main driver of near-surface temperature, followed by
+  hillslope position, canopy and northness. Valley bottoms vary most, and large-scale
+  cold-air pooling reverses the elevation effect on mean temperature. [abstract]
+- Used here for: the topographic-position features and northness.
 
 ---
 
-**GeoAI in Temperature Correction: Feature Importance with SHAP**
-(2025). *IJGI*, 15(1).
-https://doi.org/10.3390/ijgi15010031
+## Machine learning with terrain predictors
 
-SHAP analysis confirming elevation, slope, aspect, and TRI as dominant terrain
-predictors in gradient-boosting temperature downscaling. Reference for Propositions 5, 6.
+**Chajaei F., Bagheri H. (2024).** Machine learning framework for high-resolution air
+temperature downscaling using LiDAR-derived urban morphological features. *Urban
+Climate* 57, 102102. https://doi.org/10.1016/j.uclim.2024.102102
 
----
+- Shows: LightGBM downscales air temperature with RMSE 0.352 K. Its predictors are
+  LiDAR urban morphology plus weather variables, not terrain indices. [abstract]
+- Used here for: support for LightGBM as the regression model.
 
-**Spatial Downscaling of Precipitation Data Based on XGBoost-MGWR**
-(2024). *Land*, 13(4).
-https://www.mdpi.com/2073-445X/13/4/448
+**Luo H. et al. (2026).** GeoAI in temperature correction for rice heat stress
+monitoring with geostationary meteorological satellites. *ISPRS International Journal
+of Geo-Information* 15(1), 31. https://doi.org/10.3390/ijgi15010031
 
-XGBoost downscaling using TPI at multiple scales; demonstrates value of multi-scale
-terrain position features for precipitation. Reference for Proposition 6.
+- Shows: in XGBoost, LightGBM and random-forest corrections of gridded temperature,
+  the raw temperature dominates feature importance (36.5 %). DEM (11.7 %), TPI
+  (9.1 %), slope (8.2 %) and TRI (7.7 %) follow. The ranking is built-in importance,
+  not SHAP. [full text]
+- Used here for: support for adding terrain predictors to a gridded-temperature
+  predictor.
 
----
+**He H., Wang J., Ding J., Wang L. (2024).** Spatial downscaling of precipitation data in
+arid regions based on the XGBoost-MGWR model: a case study of the Turpan–Hami region.
+*Land* 13(4), 448. https://doi.org/10.3390/land13040448
 
-## CERRA reanalysis validation
+- Shows: XGBoost with SHAP selects climate predictors, and a multiscale
+  geographically weighted regression adds slope, aspect and elevation. The paper does
+  not use TPI. [full text]
+- Used here for: context for precipitation downscaling with terrain covariates.
 
-**Validating the Copernicus European Regional Reanalysis (CERRA) for Human-Biometeorological Applications**
-(2023). *MDPI Atmosphere*, 26(1).
-https://www.mdpi.com/2673-4931/26/1/111
+**Fuentes-Franco R. et al. (2025).** Pan-European high-resolution downscaling using deep
+learning. *JGR: Machine Learning and Computation* 2(4), e2025JH000630.
+https://doi.org/10.1029/2025JH000630
 
-CERRA validation at 35 Greek stations; cold-biased by up to 2 °C, with clear
-elevation-dependent bias increase. Motivates delta-elevation correction (Proposition 1).
+- Shows: a convolutional network emulates 2 m temperature and precipitation and is
+  compared with CERRA and HCLIM. It stays close to CERRA but underestimates cold and
+  wet extremes. [abstract]
+- Used here for: context for the CERRA-patch CNN candidate (AGENTS §16).
 
----
+**Ericson W. et al. (2025).** Evaluating machine-learning models for wind-speed
+downscaling from ECMWF-IFS data. *Quarterly Journal of the Royal Meteorological Society*
+151(773), e5063. https://doi.org/10.1002/qj.5063
 
-**CERRA, the Copernicus European Regional Reanalysis System**
-Ridal M. et al. (2024). *Quarterly Journal of the Royal Meteorological Society*.
-https://rmets.onlinelibrary.wiley.com/doi/10.1002/qj.4764
+- Shows: a benchmark of super-resolution networks for wind downscaling. The proposed
+  transformer (Windflow-SRnet) has 35 % lower error than linear interpolation.
+  [abstract]
+- Used here for: context only. The abstract mentions neither LightGBM nor u/v
+  predictors; `cerra_u10`/`cerra_v10` stand on the circulation argument in AGENTS §5.
 
-Official CERRA system description; confirms ~5 km native grid, orography storage,
-and analysis/forecast stream architecture used by cerra_extract.py.
+**Kartal S., Basu S., Watson S.J. (2023).** A decision-tree-based measure–correlate–predict
+approach for peak wind gust estimation from a global reanalysis dataset. *Wind
+Energy Science* 8(10), 1533–1551. https://doi.org/10.5194/wes-8-1533-2023
 
----
-
-**Comparison of High-Resolution Climate Reanalysis Datasets for Hydro-Climatic Impact Studies**
-(2025). *Hydrology and Earth System Sciences*, 29, 4153.
-https://hess.copernicus.org/articles/29/4153/2025/
-
-CERRA-Land identified as most reliable for surface temperature; bias grows with
-elevation. Reference motivating Proposition 1.
-
----
-
-**Pan-European High-Resolution Downscaling Using Deep Learning**
-(2025). *JGR Atmospheres*.
-https://agupubs.onlinelibrary.wiley.com/doi/full/10.1029/2025JH000630
-
-Deep-learning downscaling of CERRA to sub-kilometre resolution over Europe;
-terrain predictors significantly improve upon plain CERRA interpolation.
-
----
-
-## Longwave radiation and sky view factor
-
-**Topographic Radiation Modeling and Spatial Scaling of Clear-Sky Land Surface Longwave Radiation over Rugged Terrain**
-(ResearchGate).
-https://www.researchgate.net/publication/284095517
-
-SVF controls incoming longwave radiation and nocturnal cooling rates;
-primary reference for Proposition 7.
+- Shows: tree-based models estimate peak gusts from reanalysis predictors, with
+  feature importances reported. [abstract]
+- Used here for: the tree-model gust approach. The rationale for `gust_factor_cerra`
+  (gust/wind as a boundary-layer signal) is this project's, not the paper's.
 
 ---
 
-**Modeling Surface Longwave Radiation over High-Relief Terrain**
-(2019). *Remote Sensing of Environment*.
-https://www.sciencedirect.com/science/article/abs/pii/S0034425719305760
+## CERRA
 
-Parameterization scheme for SVF-based longwave downwelling; shows sky view factor
-dominates nocturnal Tmin depression in valleys. Reference for Proposition 7.
+**Ridal M. et al. (2024).** CERRA, the Copernicus European Regional Reanalysis system.
+*Quarterly Journal of the Royal Meteorological Society* 150(763), 3385–3411.
+https://doi.org/10.1002/qj.4764
 
----
+- Shows: the system description: a 5.5 km grid, an 11 km 10-member ensemble of data
+  assimilations, and added value over ERA5 in complex terrain. [abstract]
+- Used here for: the grid, orography and forecast-stream handling in
+  `cerra_extract.py`.
 
-## Precipitation distribution correction (quantile mapping)
+**Galanaki E. et al. (2023).** Validating the Copernicus European Regional Reanalysis
+(CERRA) dataset for human-biometeorological applications. *Environmental Sciences
+Proceedings* 26(1), 111. https://doi.org/10.3390/environsciproc2023026111
 
-**Technical Note: Downscaling RCM precipitation to the station scale using statistical
-transformations — a comparison of methods**
-Gudmundsson L. et al. (2012). *Hydrology and Earth System Sciences*, 16, 3383–3390.
-https://hess.copernicus.org/articles/16/3383/2012/
+- Shows: against 35 stations of the NOA network in Greece (2010–2020), CERRA 2 m
+  temperature has RMSE mostly below 2 °C with a mainly cold bias. [full text]
+- Used here for: evidence that raw CERRA is biased at Greek stations, which the
+  station-trained model corrects (§12). The paper reports no elevation dependence.
 
-Empirical quantile mapping with wet-day frequency correction (the `fitQmapQUANT`
-method). Basis for the wet-day threshold handling in `bias_correct.fit_eqm` and the
-interpolation QM (`seasonal_precip_eqm`) used inside the final precipitation blend.
+**Wood R.R. et al. (2025).** Comparison of high-resolution climate reanalysis datasets
+for hydro-climatic impact studies. *Hydrology and Earth System Sciences* 29(17), 4153–4178.
+https://doi.org/10.5194/hess-29-4153-2025
 
----
-
-**Empirical-statistical downscaling and error correction of daily precipitation from
-regional climate models**
-Themeßl M. J., Gobiet A. & Leuprecht A. (2011). *International Journal of Climatology*,
-31(10), 1530–1544. https://doi.org/10.1002/joc.2168
-
-Per-day-of-year window quantile mapping; motivates the smooth ±45-day DOY windows in
-`seasonal_precip_eqm` rather than hard seasonal bins.
-
----
-
-**Bias correction of GCM precipitation by quantile mapping: How well do methods
-preserve changes in quantiles and extremes?**
-Cannon A. J., Sobie S. R. & Murdock T. Q. (2015). *Journal of Climate*, 28, 6938–6959.
-https://doi.org/10.1175/JCLI-D-14-00754.1
-
-Comparison of quantile-mapping methods and preservation of changes in extremes;
-methodological context for evaluating the >20/>50 mm tail.
+- Shows: among high-resolution reanalyses, CERRA is the most reliable overall, chiefly
+  for precipitation. For temperature the datasets are similar; CERRA and CHELSA have
+  smaller biases that clearly increase with elevation. [abstract]
+- Used here for: the elevation-difference correction (`delta_elev_m`).
 
 ---
 
-**Stop using the RMSE for precipitation (target-metric mismatch)**
-arXiv:2509.08369.
+## Longwave radiation and sky-view factor
 
-Argues the conditional mean, not the median, is the correct target when total-amount
-preservation matters — rationale for training the Gamma conditional-mean `precip_mean`
-rather than relying on the p50 median as the amount estimate.
+**Yan G., Jiao Z., Wang T., Mu X. (2020).** Modeling surface longwave radiation over
+high-relief terrain. *Remote Sensing of Environment* 237, 111556.
+https://doi.org/10.1016/j.rse.2019.111556
 
----
+- Shows: a terrain longwave model (TLRM). Ignoring terrain errs by up to −60 W m⁻² in
+  valleys. [search snippets]
+- Used here for: the sky-view factor `svf`. The paper says nothing about minimum
+  temperature.
 
-## Precipitation and wind machine-learning downscaling
-
-**Multi-quantile regression for extreme precipitation downscaling (Q-SRDRN)**
-arXiv:2605.12762.
-
-Extreme-event sample upweighting for the upper quantiles — basis for the
-`EXTREME_SAMPLE_WEIGHT` upweighting of p90/p95/p99 wet-day training.
+A further ResearchGate item (publication 284095517, probably Yan G. et al. 2016,
+*Remote Sensing of Environment* 172, 15–27) could not be confirmed and is not relied on.
 
 ---
 
-**Evaluating machine-learning models for wind-speed downscaling from ECMWF-IFS data**
-Ericson et al. (2025). *Quarterly Journal of the Royal Meteorological Society*.
-https://doi.org/10.1002/qj.5063
+## Quantile mapping and bias adjustment
 
-LightGBM wind downscaling; 10 m u/v components as primary directional predictors —
-motivates adding `cerra_u10`/`cerra_v10` to the wind/gust feature sets.
+**Gudmundsson L., Bremnes J.B., Haugen J.E., Engen-Skaugen T. (2012).** Technical note:
+downscaling RCM precipitation to the station scale using statistical
+transformations – a comparison of methods. *Hydrology and Earth System Sciences*
+16(9), 3383–3390. https://doi.org/10.5194/hess-16-3383-2012
+
+- Shows: across 82 Norwegian stations, nonparametric transformations (empirical
+  quantile mapping) perform best. [abstract]
+- Used here for: the EQM in `bias_correct.py` and the wet-day handling of the
+  precipitation blend (§7). The wet-day correction follows the `qmap` R package of
+  the same authors.
+
+**Themeßl M.J., Gobiet A., Leuprecht A. (2011).** Empirical-statistical downscaling and
+error correction of daily precipitation from regional climate models.
+*International Journal of Climatology* 31(10), 1530–1544.
+https://doi.org/10.1002/joc.2168
+
+- Shows: quantile mapping is the best of the compared methods, especially at high
+  quantiles. [abstract]
+- Used here for: quantile mapping of precipitation. The ±45-day day-of-year windows
+  are this project's choice.
+
+**Cannon A.J., Sobie S.R., Murdock T.Q. (2015).** Bias correction of GCM precipitation by
+quantile mapping: how well do methods preserve changes in quantiles and extremes?
+*Journal of Climate* 28(17), 6938–6959. https://doi.org/10.1175/JCLI-D-14-00754.1
+
+- Shows: plain quantile mapping can inflate trends in extremes. Quantile delta mapping
+  preserves the model's relative changes. [abstract]
+- Used here for: the planned QDM comparison (AGENTS §16, Step 4).
+
+**Lange S. (2019).** Trend-preserving bias adjustment and statistical downscaling with
+ISIMIP3BASD (v1.0). *Geoscientific Model Development* 12(7), 3055–3070.
+https://doi.org/10.5194/gmd-12-3055-2019
+
+- Used here for: the planned ISIMIP3BASD comparison (Step 4). [metadata]
 
 ---
 
-**A decision-tree-based measure-correlate-predict approach for peak wind-gust
-estimation (INTRIGUE)**
-Wind Energy Science (2023), 8, 1533. https://wes.copernicus.org/articles/8/1533/2023/
+## Precipitation and extremes as learning targets
 
-Gradient-boosting gust modelling; the gust factor `gust/wind` encodes boundary-layer
-state — basis for the derived `gust_factor_cerra` predictor.
+**Hunt K.M.R. (2025).** Stop using root-mean-square error as a precipitation target!
+arXiv:2509.08369. https://arxiv.org/abs/2509.08369
+
+- Shows: RMSE implies Gaussian errors, which precipitation lacks, and a Tweedie-
+  deviance loss is proposed instead. [abstract]
+- Used here for: the non-Gaussian amount model (`precip_mean`, Gamma objective). The
+  paper does not argue mean versus median.
+
+**Najafi H., Lagerwall G., Obeysekera J., Liu J. (2026).** Multi-quantile regression for
+extreme precipitation downscaling. arXiv:2605.12762.
+https://arxiv.org/abs/2605.12762
+
+- Shows: pinball-loss heads for p50/p95/p99/p99.9 with conditional-VAE augmentation.
+  [abstract]
+- Used here for: the upper precipitation quantiles. Its abstract does not describe
+  the sample upweighting used here (`EXTREME_SAMPLE_WEIGHT`), which is this
+  project's choice.
+
+---
+
+## Evaluation, homogeneity and candidate models
+
+**Jolliffe I.T., Stephenson D.B. (eds) (2003).** *Forecast Verification: A Practitioner's
+Guide in Atmospheric Science*, 1st edn. Wiley, Chichester. ISBN 978-0-471-49759-2.
+
+- Used here for: the event scores (POD, FAR, CSI, frequency bias) in §12.3 and the
+  legacy LOOCV.
+
+**Alexandersson H. (1986).** A homogeneity test applied to precipitation data. *Journal
+of Climatology* 6(6), 661–675. https://doi.org/10.1002/joc.3370060607
+
+- Used here for: the SNHT homogeneity flags in the station archive.
+
+**Vaughan A., Tebbutt W., Hosking J.S., Turner R.E. (2022).** Convolutional conditional
+neural processes for local climate downscaling. *Geoscientific Model Development*
+15(1), 251–268. https://doi.org/10.5194/gmd-15-251-2022
+
+**Gorishniy Y., Kotelnikov A., Babenko A. (2025).** TabM: advancing tabular deep learning
+with parameter-efficient ensembling. *ICLR 2025*. arXiv:2410.24210.
+
+**Baño-Medina J. et al. (2022).** Downscaling multi-model climate projection ensembles
+with deep learning (DeepESD): contribution to CORDEX EUR-44. *Geoscientific Model
+Development* 15(17), 6747–6758. https://doi.org/10.5194/gmd-15-6747-2022
+
+- Used here for: the candidate models of Step 2 (AGENTS §16). [metadata]
+
+---
+
+## Damage functions and the Delos marble (beta)
+
+**Lipfert F.W. (1989).** Atmospheric damage to calcareous stones: comparison and
+reconciliation of recent experimental findings. *Atmospheric Environment* 23(2),
+415–429. https://doi.org/10.1016/0004-6981(89)90587-8
+
+- Used here for: the clean-rain ("karst") recession coefficient of 18.8 µm per metre
+  of rain, based on calcite solubility at 330 ppm CO₂, in `carbonate_recession`.
+  [confirmed in three secondary full texts; the original was not read]
+
+**Coletti C. (2024).** Climate change threats to stone cultural heritage: state of the
+art of quantitative damage functions and new challenges for a sustainable future.
+*Heritage* 7(6), 3276–3290. https://doi.org/10.3390/heritage7060154
+
+- Shows: a review of quantitative stone damage functions, which reports the Lipfert
+  coefficient. [full text]
+- Used here for: the coefficient only. The review does not say that the karst term
+  dominates in low-pollution settings.
+
+**Grossi C.M., Brimblecombe P., Harris I. (2007).** Predicting long term freeze–thaw
+risks on Europe built heritage and archaeological sites in a changing climate.
+*Science of the Total Environment* 377(2–3), 273–281.
+https://doi.org/10.1016/j.scitotenv.2007.02.014
+
+- Used here for: the freeze-thaw cycle definition in `freeze_thaw_cycles`. [metadata]
+
+**Sabbioni C., Brimblecombe P., Cassar M. (eds) (2010).** *The Atlas of Climate Change
+Impact on European Cultural Heritage: Scientific Analysis and Management
+Strategies*. Anthem Press, London. ISBN 978-1-84331-798-2.
+
+- Used here for: the salt-crystallization cycles at the halite deliquescence point
+  (RH 75.5 %), from the Noah's Ark project ("Global Climate Change Impact on Built
+  Heritage and Cultural Landscapes"). [publisher and catalogue]
+
+**Vettor T. et al. (2021).** Delos archaeological marbles: a preliminary geochemistry-
+based quarry provenance study. *Archaeometry* 63(5), 907–922.
+https://doi.org/10.1111/arcm.12655
+
+- Shows: a portable-XRF geochemistry study with PCA, tested on two artefacts.
+  [abstract]
+- Used here for: context for the choice of marble constants (Naxian by default). The
+  abstract does not list the source quarries.
+
+**Thornthwaite C.W. (1948).** An approach toward a rational classification of climate.
+*Geographical Review* 38(1), 55–94. https://doi.org/10.2307/210739
+
+- Used here for: potential evapotranspiration and the aridity index P/PET in
+  `projections/ba_postprocessing.py`, including the day-length and month-length
+  correction.
+
+**Allen R.G., Pereira L.S., Raes D., Smith M. (1998).** *Crop Evapotranspiration:
+Guidelines for Computing Crop Water Requirements*. FAO Irrigation and Drainage Paper
+56. FAO, Rome.
+
+- Used here for: daylight hours from latitude and day of year (solar declination,
+  sunset hour angle; eqs 24, 25 and 34), which give the Thornthwaite day-length factor.
