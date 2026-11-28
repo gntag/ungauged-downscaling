@@ -8,21 +8,21 @@ Delos island DEM pipeline
 5. Save GeoTIFF + elevation PNG and print an ASCII terrain map.
 
 Outputs (written to the same directory as this script):
-  delos_mapzen_s2coast.tif
+  delos_mapzen_s2coast.tif   (config.DELOS_DEM_TIF reads it from here)
   delos_mapzen_s2coast.png
+
+Run from the repository root, since it imports downscaling.config:
+  python -m raster.delos_mapzen_s2coast
 """
 
 import io
 import math
 import os
-import struct
-import sys
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 import requests
 import rasterio
 from PIL import Image
@@ -30,15 +30,14 @@ from rasterio.crs import CRS
 from rasterio.io import MemoryFile
 from rasterio.mask import mask as rio_mask
 from rasterio.transform import from_bounds
-from shapely.geometry import LineString, mapping
+from shapely.geometry import mapping
 from shapely.ops import linemerge, polygonize, unary_union
+
+from downscaling.maps import read_s2coast_lines, s2coast_line_path
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 HERE         = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))           # repo root, for downscaling.config
-from downscaling.config import S2COAST_DIR          # noqa: E402  machine path lives in config.py
-
-S2COAST_SHP  = str(S2COAST_DIR / "S2Coast-2023_Polyline_diss.shp")
+S2COAST_SHP  = s2coast_line_path()   # under config.S2COAST_DIR
 OUT_TIF      = os.path.join(HERE, "delos_mapzen_s2coast.tif")
 OUT_PNG      = os.path.join(HERE, "delos_mapzen_s2coast.png")
 
@@ -50,56 +49,6 @@ TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.
 # Tight bbox around Delos only (excludes Rinia to the west)
 LON0, LON1 = 25.260, 25.285
 LAT0, LAT1 = 37.370, 37.420
-
-
-# ── S2Coast binary scanner (mirrors plot_ba_data._scan_shp_lines) ─────────────
-def _scan_shp_lines(shp_path, lon0, lon1, lat0, lat1):
-    segments = []
-    with open(shp_path, "rb") as f:
-        f.seek(100)
-        while True:
-            header = f.read(8)
-            if len(header) < 8:
-                break
-            _, content_len_words = struct.unpack(">II", header)
-            content_bytes = content_len_words * 2
-            shape_raw = f.read(4)
-            if len(shape_raw) < 4:
-                break
-            shape_type = struct.unpack("<i", shape_raw)[0]
-            if shape_type not in (3, 5):
-                f.seek(content_bytes - 4, 1)
-                continue
-            bbox_raw = f.read(32)
-            if len(bbox_raw) < 32:
-                break
-            xmin, ymin, xmax, ymax = struct.unpack("<dddd", bbox_raw)
-            remaining = content_bytes - 36
-            if xmax < lon0 or xmin > lon1 or ymax < lat0 or ymin > lat1:
-                f.seek(remaining, 1)
-                continue
-            rest = f.read(remaining)
-            if len(rest) < 8:
-                continue
-            n_parts  = struct.unpack("<i", rest[0:4])[0]
-            n_points = struct.unpack("<i", rest[4:8])[0]
-            if n_parts < 1 or n_points < 2:
-                continue
-            parts_end = 8 + n_parts * 4
-            parts     = list(struct.unpack(f"<{n_parts}i", rest[8:parts_end]))
-            pts_start = parts_end
-            pts_bytes = rest[pts_start: pts_start + n_points * 16]
-            if len(pts_bytes) < n_points * 16:
-                continue
-            points = np.frombuffer(pts_bytes, dtype="<f8").reshape(n_points, 2)
-            for p_i in range(n_parts):
-                p_start = parts[p_i]
-                p_end   = parts[p_i + 1] if p_i + 1 < n_parts else n_points
-                if p_end - p_start < 2:
-                    continue
-                xy = points[p_start:p_end]
-                segments.append((xy[:, 0], xy[:, 1]))
-    return segments
 
 
 # ── Tile helpers ──────────────────────────────────────────────────────────────
@@ -129,12 +78,13 @@ def _terrarium_decode(arr):
 # STEP 1 — S2Coast island polygon
 # ══════════════════════════════════════════════════════════════════════════════
 print("Step 1: Loading S2Coast shoreline ...", flush=True)
-raw_segs = _scan_shp_lines(S2COAST_SHP, LON0, LON1, LAT0, LAT1)
-lines = [
-    LineString(zip(lx, ly))
-    for lx, ly in raw_segs
-    if not (lx.max() < LON0 or lx.min() > LON1 or ly.max() < LAT0 or ly.min() > LAT1)
-]
+# Whole shoreline records meeting the box come back; keep only their parts
+# that reach it, so polygonize sees the Delos coast and not the whole record.
+lines = []
+for line in read_s2coast_lines(LON0, LON1, LAT0, LAT1, shp_path=S2COAST_SHP):
+    x0, y0, x1, y1 = line.bounds
+    if not (x1 < LON0 or x0 > LON1 or y1 < LAT0 or y0 > LAT1):
+        lines.append(line)
 print(f"  Segments in bbox : {len(lines)}")
 
 merged = linemerge(unary_union(lines))
@@ -242,7 +192,7 @@ elev  = out_img[0]
 valid = elev[~np.isnan(elev)]
 e_min, e_max, e_mean = float(valid.min()), float(valid.max()), float(valid.mean())
 
-print(f"\nElevation stats:")
+print("\nElevation stats:")
 print(f"  Min  : {e_min:.2f} m")
 print(f"  Max  : {e_max:.2f} m")
 print(f"  Mean : {e_mean:.2f} m")

@@ -15,6 +15,11 @@ HOW TO USE
 3. plt_config.py is excluded from version control (.gitignore).
    This template (plt_config_template.py) IS version-controlled and contains
    no personal paths.
+
+The input and data paths of the plotting scripts come from downscaling/config.py
+(CORDEX_BC_DIR for the bias-corrected files and the ba_<var>.csv tables written
+next to them, S2COAST_DIR for the coastline, DELOS_DEM_TIF for the elevation
+raster); this file holds only figure outputs and styling.
 """
 from pathlib import Path
 
@@ -30,19 +35,9 @@ _ROOT = Path(__file__).resolve().parent.parent
 # Paths  ← EDIT THESE FOR YOUR MACHINE
 # ---------------------------------------------------------------------------
 
-# Directory containing bias-corrected CORDEX NetCDF files produced by
-# cordex_bias_correct.py.  ba_postprocessing.py reads {model}_bc_*.nc here.
-INPUT_DIR = str(_ROOT / "downscaling" / "ba_downscaled")   # <-- EDIT IF NEEDED
-
-# Directory where ba_postprocessing.py and plot_ba_data.py write output files.
+# Directory where projections/plot_ba_data.py writes ba_<var>.png
+# (the ba_<var>.csv tables it reads stay in config.CORDEX_BC_DIR).
 OUTPUT_DIR = str(_ROOT / "downscaling" / "output" / "plots")  # <-- EDIT IF NEEDED
-
-# Path to the S2Coast-2023 dissolved shoreline shapefile used in map figures.
-# Download from: https://coastline.eu/
-S2COAST_SHP = "/path/to/S2Coast2023_ShapeFile_vector/S2Coast-2023_Polyline_diss.shp"  # <-- EDIT
-
-# Mapzen elevation raster clipped to Delos.  Used by plot_delos_sealevel.py.
-TIF_PATH = str(_ROOT / "raster" / "delos_mapzen_s2coast.tif")  # <-- EDIT IF NEEDED
 
 # Output path for the sea-level-risk two-panel figure.
 SEALEVEL_OUTPUT_PATH = str(_ROOT / "downscaling" / "output" / "plots" / "delos_sealevel_risk.png")
@@ -60,7 +55,6 @@ PRECIP_CMAP = LinearSegmentedColormap.from_list(
 # ---------------------------------------------------------------------------
 PLOT_DPI    = 300
 FIG_W       = 9.0
-FIG_H       = 36.0
 MAP_PADDING = 0.005
 
 # ---------------------------------------------------------------------------
@@ -75,7 +69,6 @@ FONT_PANEL_SUBTITLE = 20
 FONT_PANEL_LETTER   = 18
 FONT_CBAR_LABEL     = 24
 FONT_CBAR_TICK      = 20
-FONT_FOOTER         = 9
 FONT_NODATA         = 14
 
 # ---------------------------------------------------------------------------
@@ -85,8 +78,30 @@ CBAR_SHRINK = 0.35
 CBAR_ASPECT = 40
 
 # ---------------------------------------------------------------------------
-# Variable plot specifications (see plt_config.py for full documentation)
+# Variable plot specifications
 # ---------------------------------------------------------------------------
+# Each entry controls one figure produced by projections/plot_ba_data.py and
+# one ba_<key>.csv written by projections/ba_postprocessing.py.
+#
+# stat_type options:
+#   'annual_mean'    — mean of daily values per complete calendar year
+#   'annual_sum'     — sum  of daily values per complete calendar year
+#   'count_gt:<N>'   — days/year where variable > N  (N in the variable's units)
+#   'count_lt:<N>'   — days/year where variable < N
+#   'r99p_days'      — days/year exceeding the member's own pixel-wise 99th
+#                      percentile of historical wet days (> 1 mm). A day count,
+#                      not ETCCDI R99p (which is the precipitation total on them)
+#   'aridity_index'  — UNEP AI = P_annual / PET_annual  (Thornthwaite 1948,
+#                      with the day-length correction)
+#
+# levels      — contour break values shared across all 7 panels of one figure.
+#               Adjust after inspecting first-run output if values clip.
+# extend      — colorbar extension arrows: 'both' | 'min' | 'max' | 'neither'
+# scale       — multiply computed statistic before plotting (e.g. 10.0 converts
+#               annual days → decadal days for more intuitive numbers)
+# use_config_levels — if True, use 'levels' exactly; if False (default), let
+#               auto_levels() choose break values from the data percentiles.
+
 VARIABLES = {
     "tmean": {
         "varname":   "tmean",
@@ -163,9 +178,9 @@ VARIABLES = {
         "extend":            "max",
         "use_config_levels": True,
     },
-    "days_r99p": {
+    "r99p_days": {
         "varname":   "precip",
-        "stat_type": "precip_r99p",
+        "stat_type": "r99p_days",
         "title":     "Mean Decadal Extreme Precipitation Days\n(daily precip > 99th percentile of wet days)",
         "unit":      "days\ndecade$^{-1}$",
         "cmap":      PRECIP_CMAP,

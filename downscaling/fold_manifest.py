@@ -4,15 +4,12 @@ fold_manifest.py
 Builds and loads the frozen Step 2 fold manifest: one row per canonical
 station, assigning a grouped spatial-fold id used identically by every
 benchmark model (LightGBM today; TabM/patch-CNN later) so no model script
-invents its own split (AGENTS.md (Part B), "Architecture
-guardrails": "The fold manifest is created once from canonical identities;
-individual model scripts may read it but may not invent their own split.").
+invents its own split (AGENTS.md §9, invariant 3).
 
 This replaces true per-station LOOCV (one retrain per station per model) with
-grouped spatial-fold cross-validation for every model, including LightGBM -- a
-deliberate, documented deviation from the plan's literal "exact
-canonical-station LOOCV" wording, made for compute-cost reasons on this
-hardware (see Step 2 Design Decision Record).
+grouped spatial-fold cross-validation for every model, including LightGBM,
+for compute-cost reasons on this hardware (AGENTS.md §11.1, "Why not
+per-station LOOCV").
 
 HOW MANY FOLDS, AND WHY
 -----------------------
@@ -45,8 +42,8 @@ standard Python approach to blockCV-style spatial blocks (Valavi et al.
 separated folds", https://doi.org/10.1111/2041-210X.13107). Coordinates are
 projected to a locally equal-angle space (lon * cos(mean_lat)) before
 clustering so Euclidean KMeans distance approximates great-circle distance.
-Each fold is then a real geographic cluster, so it doubles as the plan's
-"leave-region-out" harder test (Appendix A) without a second mechanism.
+Each fold is then a real geographic cluster, so it doubles as the
+leave-region-out test (AGENTS.md §11.1) without a second mechanism.
 
 DUPLICATE-RISK PINNING
 -----------------------

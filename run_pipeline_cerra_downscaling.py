@@ -5,10 +5,10 @@ End-to-end CERRA statistical downscaling pipeline for the Delos grid.
 
 OVERVIEW
 --------
-This script orchestrates the full nine-step pipeline that trains per-zone
-LightGBM quantile-regression models on NOAA GSOD station observations +
-CERRA reanalysis predictors, then applies those models to every point in
-the Delos target grid.
+This script orchestrates the full nine-step pipeline that trains LightGBM
+quantile-regression models on regional station observations (the
+station-archive, AGENTS.md §2.1) + CERRA reanalysis predictors, then applies
+those models to every point in the Delos target grid.
 
   Step 1  Load station observations from the consolidated archive (archive_ingest.py)
   Step 2  Extract CERRA predictors at station locations (cerra_extract.py)
@@ -22,16 +22,20 @@ the Delos target grid.
   Step 8  Build training DataFrame and train per-zone LightGBM models (train.py)
   Step 9  Apply zone-ensemble models to Delos grid, write output Zarr (predict.py)
 
-NEW FEATURES ADDED (vs. original pipeline)
--------------------------------------------
-  delta_elev_m      : target elevation − CERRA grid elevation (Prop. 1)
-  lapse_correction_c: delta_elev_m × monthly ELR / 1000 (Prop. 2)
-  fetch_N … fetch_NW: 8-direction ocean fetch (Prop. 3)
-  cerra_u10/v10     : CERRA wind components derived from wdir10 + si10 (Prop. 4)
-  dem_northness/east: aspect from high-res DEM (Prop. 5)
-  tpi_500m/2000m    : topographic position index from DEM (Prop. 6)
-  svf               : sky view factor from DEM (Prop. 7)
-  Per-zone training : soft zone memberships replace single mean-Delos target (Prop. 8)
+FEATURES
+--------
+The feature contract is AGENTS.md §5; derived features come from
+train.add_derived_features, the one definition shared with prediction and
+validation:
+  delta_elev_m      : target elevation − elevation of the CERRA cells the
+                      predictors come from
+  lapse_correction_c: delta_elev_m × monthly ELR / 1000
+  fetch_N … fetch_NW: log1p of 8-direction ocean fetch
+  cerra_u10/v10     : CERRA wind components derived from wdir10 + si10
+  dem_northness/east: direction the DEM slope faces (+1 = north/east-facing)
+  tpi_500m/2000m    : topographic position index from the DEM
+  svf               : sky view factor from the DEM
+  Zone training     : soft zone memberships weight the temperature/RH models
 
 CACHING
 -------
@@ -39,9 +43,10 @@ CERRA extraction (steps 2 and 3) and geographic features (steps 4-5) are slow
 (hours for ~1,200 stations).  They are cached per location id under
 config.CACHE_DIR (downscaling/cache.py): a run extracts only the ids its cache
 lacks, so a regenerated station archive adds its new stations instead of being
-silently matched against an old station set.  The CERRA file name carries the
-year range.  Delete a cache file to force re-extraction (e.g. after changing
-the extraction code or re-downloading CERRA).
+silently matched against an old station set.  A location whose coordinates
+changed is recomputed too.  The CERRA file name carries the year range.
+Delete a cache file to force re-extraction (e.g. after changing the
+extraction code or re-downloading CERRA).
 
 USAGE
 -----
@@ -59,9 +64,8 @@ import time
 
 import pandas as pd
 
-from downscaling.cache import cerra_at, geo_at
+from downscaling.cache import cerra_at, geo_at, load_delos_points, station_locations
 from downscaling.config import (
-    DELOS_CSV,
     MODEL_DIR,
     OUT_DIR,
     ELEVATION_OVERRIDES_PATH,
@@ -69,6 +73,7 @@ from downscaling.config import (
     YEAR_END,
     YEAR_START,
 )
+from downscaling.oof import precip_donor_pairs, zone_features
 from downscaling.predict import predict_delos
 from downscaling.similarity import (
     N_ZONES,
@@ -76,31 +81,7 @@ from downscaling.similarity import (
     compute_zone_similarity,
 )
 from downscaling.archive_ingest import load_station_observations
-from downscaling.train import build_training_df, train_all
-
-_ALL_VARS = ["tmean", "tmin", "tmax", "rh", "precip", "wind", "gust"]
-
-
-# ---------------------------------------------------------------------------
-# Helpers (unchanged from original)
-# ---------------------------------------------------------------------------
-
-def _assert_full_month_coverage(cerra_df: pd.DataFrame, label: str) -> None:
-    months  = pd.to_datetime(cerra_df["date"]).dt.month.unique()
-    missing = sorted(set(range(1, 13)) - set(months))
-    if missing:
-        raise ValueError(
-            f"{label}: CERRA extraction is missing months {missing}. "
-            "Delete the parquet cache and verify all CERRA NetCDF files are present."
-        )
-
-
-def _monthly_clim(cerra_df: pd.DataFrame, id_col: str) -> pd.DataFrame:
-    df    = cerra_df.copy()
-    df["month"] = pd.to_datetime(df["date"]).dt.month
-    pivot = df.groupby([id_col, "month"])["cerra_tmean"].mean().unstack("month")
-    pivot.columns = [f"cerra_tmean_m{int(m):02d}" for m in pivot.columns]
-    return pivot.reset_index()
+from downscaling.train import ALL_VARS, build_training_df, train_all
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +91,7 @@ def _monthly_clim(cerra_df: pd.DataFrame, id_col: str) -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Delos statistical downscaling pipeline")
     parser.add_argument(
-        "--vars", nargs="+", choices=_ALL_VARS, default=None, metavar="VAR",
+        "--vars", nargs="+", choices=ALL_VARS, default=None, metavar="VAR",
         help="Variables to (re)train LightGBM models for. Default: all.",
     )
     args = parser.parse_args()
@@ -127,29 +108,19 @@ def main() -> None:
     print(f"   {len(stations)} station-days from {stations['station_id'].nunique()} stations "
           f"({time.time()-t0:.0f}s)")
 
-    station_locs = (
-        stations[["station_id", "lat", "lon", "elevation_m"]]
-        .drop_duplicates("station_id")
-        .rename(columns={"station_id": "id"})
-    )
+    station_locs = station_locations(stations)
 
     # ── 2. CERRA at station locations ────────────────────────────────────────
     print("━━ 2/9  Extracting CERRA values at station locations")
     t0 = time.time()
     cerra_stations = cerra_at(station_locs, "stations")
-    _assert_full_month_coverage(cerra_stations, "cerra_stations")
     print(f"   {len(cerra_stations)} rows ({time.time()-t0:.0f}s)")
 
     # ── 3. CERRA at Delos grid ───────────────────────────────────────────────
     print("━━ 3/9  Extracting CERRA values at Delos grid points")
-    delos_locs = (
-        pd.read_csv(DELOS_CSV)[["lon", "lat", "VALUE"]]
-        .rename(columns={"VALUE": "elevation_m"})
-        .assign(id=lambda df: range(len(df)))[["id", "lat", "lon", "elevation_m"]]
-    )
+    delos_locs = load_delos_points()
     t0 = time.time()
     cerra_delos = cerra_at(delos_locs, "delos")
-    _assert_full_month_coverage(cerra_delos, "cerra_delos")
     print(f"   {len(cerra_delos)} rows ({time.time()-t0:.0f}s)")
 
     # ── 4-5. Static CERRA terrain + geographic features ─────────────────────
@@ -165,26 +136,19 @@ def main() -> None:
 
     # ── 6. Soft zone memberships ─────────────────────────────────────────────
     # Each Delos point gets a (N_ZONES,) vector of soft memberships based on
-    # its coast distance, elevation, and dem_northness.  Station memberships
-    # use cerra_northness as a fallback (coarser resolution but consistent).
+    # its coast distance, elevation, and dem_northness.  Stations lie off the
+    # DEM and use cerra_northness: coarser, but the same facing convention.
     print("━━ 6/9  Computing soft zone memberships")
     t0 = time.time()
 
-    # Rename id → station_id for the membership functions
-    delos_feats_for_zones = geo_delos.rename(columns={"id": "station_id"}).merge(
-        _monthly_clim(cerra_delos, "id").rename(columns={"id": "station_id"}),
-        on="station_id", how="left",
-    )
-    station_feats_for_zones = geo_stations.rename(columns={"id": "station_id"}).merge(
-        _monthly_clim(cerra_stations, "id").rename(columns={"id": "station_id"}),
-        on="station_id", how="left",
-    )
+    delos_feats_for_zones = zone_features(geo_delos, cerra_delos)
+    station_feats_for_zones = zone_features(geo_stations, cerra_stations)
 
     # Delos: prefer fine-scale DEM northness for zone assignments
     delos_memberships   = compute_zone_memberships(
         delos_feats_for_zones, northness_col="dem_northness"
     )
-    # Stations: use CERRA-scale northness (fine DEM not available everywhere)
+    # Stations: CERRA-scale northness (every station lies off the Delos DEM)
     station_memberships = compute_zone_memberships(
         station_feats_for_zones, northness_col="cerra_northness"
     )
@@ -224,17 +188,13 @@ def main() -> None:
     output_path = OUT_DIR / "delos_downscaled.zarr"
     # Donor pool for the precipitation EQM: paired (obs, CERRA) per station-day,
     # so predict.py can fit the QM(CERRA→obs) transfer and blend with the model.
-    _donor = stations[["station_id", "date", "prcp_mm"]].merge(
-        cerra_stations[["id", "date", "cerra_precip"]].rename(columns={"id": "station_id"}),
-        on=["station_id", "date"], how="inner",
-    )
-    _donor_obs   = _donor["prcp_mm"].values
-    _donor_cerra = _donor["cerra_precip"].values   # CERRA tp is kg m-2 = mm
-    _donor_doy   = pd.to_datetime(_donor["date"]).dt.dayofyear.values
+    donors = precip_donor_pairs(stations, cerra_stations)
     predict_delos(
-        cerra_delos, geo_delos, MODEL_DIR, DELOS_CSV, output_path,
+        cerra_delos, geo_delos, MODEL_DIR, output_path,
         delos_memberships=delos_memberships,
-        donor_obs=_donor_obs, donor_cerra=_donor_cerra, donor_doy=_donor_doy,
+        donor_obs=donors["prcp_mm"].to_numpy(),
+        donor_cerra=donors["cerra_precip"].to_numpy(),
+        donor_doy=pd.to_datetime(donors["date"]).dt.dayofyear.to_numpy(),
     )
     print(f"   output written to {output_path} ({time.time()-t0:.0f}s)")
 

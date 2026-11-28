@@ -1,17 +1,14 @@
 """
 run_step2_lightgbm_baseline.py
 ===============================
-Step 2A of AGENTS.md (Part B): builds the frozen fold manifest (the
-missing Step 1 hand-off artifact) and produces the expanded-data LightGBM
-out-of-fold prediction archive and metric/guardrail report, under grouped
-spatial-fold cross-validation (every model, LightGBM included -- see the
-Step 2 Design Decision Record for why this replaces literal per-station
-LOOCV).
+Step 2A of the research roadmap (AGENTS.md §16): builds or loads the frozen
+fold manifest and produces the expanded-data LightGBM out-of-fold prediction
+archive and metric/guardrail report, under grouped spatial-fold
+cross-validation (AGENTS.md §11.1 says why this replaces per-station LOOCV).
 
-Per the Step 2 design decision, this run trains ONLY the expanded-data
-LightGBM on the consolidated archive (every station the fold manifest
-includes); the old 126-station GSOD-only "frozen baseline" retrain is not
-reproduced here (AGENTS.md Part B, "Step 2 infrastructure built alongside").
+This run trains only the expanded-data LightGBM on the consolidated archive
+(every station the fold manifest includes); the old 126-station GSOD-only
+baseline is not reproduced here.
 
 Phases:
   Phase 1  Load the consolidated archive + canonical station metadata,
@@ -29,26 +26,19 @@ Phases:
 """
 from __future__ import annotations
 
-import sys
 import time
-from pathlib import Path
 
 import pandas as pd
 
-_HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
-
 from downscaling.archive_ingest import (
     apply_elevation_overrides,
-    find_pinnable_duplicate_pairs,
     load_canonical_stations,
+    load_pinnable_duplicate_pairs,
     load_station_observations,
     load_elevation_overrides,
 )
-from downscaling.cache import cerra_at, geo_at
+from downscaling.cache import cerra_at, geo_at, load_delos_points, station_locations
 from downscaling.config import (
-    DELOS_CSV,
     ELEVATION_OVERRIDES_PATH,
     FOLD_MANIFEST_PATH,
     FOLD_MANIFEST_SEED,
@@ -59,11 +49,11 @@ from downscaling.config import (
 )
 from downscaling.fold_manifest import build_fold_manifest, load_fold_manifest, save_fold_manifest
 from downscaling.metrics import compute_guardrails, compute_metric_table
-from downscaling.oof import monthly_climatology, run_grouped_cv
+from downscaling.oof import run_grouped_cv, zone_features
 from downscaling.similarity import compute_zone_memberships
 
 # Outputs live on E: (STATION_ARCHIVE_DIR's drive), never on the repository
-# drive (AGENTS.md, Part B "Shared execution constraint": G: is full). CERRA and
+# drive (AGENTS.md §4 and §9, invariant 6: G: is full). CERRA and
 # geo features come from the shared id-keyed cache in config.CACHE_DIR
 # (downscaling/cache.py), which also lives on E: and only extracts the stations
 # it is missing -- so a regenerated archive cannot be scored against features
@@ -76,7 +66,7 @@ _VARIABLE_SPEC = {
     "tmax": ("obs_tmax_c", "tmax_p50"),
     "rh": ("obs_rh_pct", "rh_p50"),
     "precip": ("obs_prcp_mm", "precip_best"),          # model-only hurdle amount
-    "precip_eqm": ("obs_prcp_mm", "precip_best_eqm"),  # production estimate (AGENTS.md A.8)
+    "precip_eqm": ("obs_prcp_mm", "precip_best_eqm"),  # production estimate (AGENTS.md §7)
     "wind": ("obs_wdsp_ms", "wind_mean"),
     "gust": ("obs_gust_ms", "gust_mean"),
 }
@@ -131,10 +121,7 @@ def _phase1_fold_manifest() -> tuple[pd.DataFrame, pd.DataFrame]:
         _check_manifest_matches(manifest, covered)
     else:
         print("   Building fold manifest …")
-        duplicate_evidence = pd.read_csv(canonical_dir / "duplicate_evidence.csv")
-        station_aliases = pd.read_csv(canonical_dir / "station_aliases.csv")
-        canonical_ids = set(stations_meta["canonical_station_id"])
-        pinnable_pairs = find_pinnable_duplicate_pairs(duplicate_evidence, station_aliases, canonical_ids)
+        pinnable_pairs = load_pinnable_duplicate_pairs(STATION_ARCHIVE_DIR)
         manifest = build_fold_manifest(
             stations_meta, pinnable_pairs, covered, N_SPATIAL_FOLDS, FOLD_MANIFEST_SEED,
         )
@@ -150,13 +137,7 @@ def _phase2_features(archive: pd.DataFrame, manifest: pd.DataFrame):
     included_ids = set(manifest.loc[manifest["included"], "canonical_station_id"])
     # Coordinates and (override-applied) elevation from the archive itself, so a
     # reviewed elevation correction reaches the features without a manifest rebuild.
-    locations = (
-        archive[archive["station_id"].isin(included_ids)]
-        [["station_id", "lat", "lon", "elevation_m"]]
-        .drop_duplicates("station_id")
-        .rename(columns={"station_id": "id"})
-        .reset_index(drop=True)
-    )
+    locations = station_locations(archive[archive["station_id"].isin(included_ids)])
 
     print(f"\nPhase 2: CERRA + geo features for {len(locations)} stations …")
     t0 = time.time()
@@ -167,17 +148,8 @@ def _phase2_features(archive: pd.DataFrame, manifest: pd.DataFrame):
     stations = archive[archive["station_id"].isin(included_ids)].reset_index(drop=True)
 
     print("\nPhase 2: loading Delos zone-centroid inputs …")
-    delos_locs = (
-        pd.read_csv(DELOS_CSV)[["lon", "lat", "VALUE"]]
-        .rename(columns={"VALUE": "elevation_m"})
-        .assign(id=lambda df: range(len(df)))[["id", "lat", "lon", "elevation_m"]]
-    )
-    cerra_delos = cerra_at(delos_locs, "delos")
-    geo_delos = geo_at(delos_locs, "delos")
-    delos_feats_for_zones = geo_delos.rename(columns={"id": "station_id"}).merge(
-        monthly_climatology(cerra_delos, "id").rename(columns={"id": "station_id"}),
-        on="station_id", how="left",
-    )
+    delos_locs = load_delos_points()
+    delos_feats_for_zones = zone_features(geo_at(delos_locs, "delos"), cerra_at(delos_locs, "delos"))
     delos_memberships = compute_zone_memberships(delos_feats_for_zones, northness_col="dem_northness")
     print(f"   -> {len(delos_memberships)} Delos grid points")
 

@@ -21,18 +21,22 @@ setting in downscaling/config.py (or via command-line flags):
 
 DAILY VALUE DERIVATION
 -----------------------
-For temperature, relative humidity, wind, and gust:
+For temperature and relative humidity:
   The p50 (median) prediction is used directly as the daily best estimate.
   (p10 and p90 are retained in the source Zarr for uncertainty quantification
   but are not written to the daily values output.)
 
 For wind and gust:
-  The modelled mean (wind_mean, gust_mean) is used rather than p50.
-  The mean model was specifically trained with a loss designed to minimise
-  spatial artefacts at the coast; p50 from a quantile-regression model can
-  exhibit step-changes near coastlines.
+  The modelled mean (wind_mean, gust_mean, L2 loss) is used rather than p50:
+  p50 from a quantile-regression model can show step-changes near coastlines.
 
 For precipitation:
+  The default is predict.py's production estimate precip_best_eqm, the blend
+  0.6 · QM_seasonal(CERRA → obs) + 0.4 · (occurrence × Gamma mean) (AGENTS.md §7).
+  Days where it is missing stay NaN: writing 0 would turn missing rain into
+  dry days.
+
+  When precip_best_eqm is absent, the fallback is the hurdle estimate.
   The two-part model produces:
     - precip_occurrence_prob  : P(wet day)    — unconditional probability
     - precip_p50, precip_p90  : conditional quantiles (wet days only)
@@ -84,7 +88,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import zarr
-from numcodecs import Blosc
 from scipy.stats import gamma as _gamma_dist
 
 from downscaling.config import (
@@ -96,11 +99,9 @@ from downscaling.config import (
     POSTPROCESS_SOURCE_ZARR,
     POSTPROCESS_THRESHOLD_PLOTS,
 )
-
-# Zarr output parameters — must match the chunking used in predict.py so
-# downstream xarray/zarr reads can use the same chunk cache efficiently.
-_ZARR_CHUNKS = (365, 50)
-_COMPRESSOR  = Blosc(cname="zstd", clevel=5)
+from downscaling.maps import edges_from_centers, values_to_grid
+# The daily store uses predict.py's chunking and compressor.
+from downscaling.predict import ZARR_CHUNKS, ZARR_COMPRESSOR
 
 _VALID_MODES = {"daily", "plots", "both"}
 
@@ -144,9 +145,17 @@ _DAILY_VALUE_DEFINITIONS = {
     },
 }
 
-_PRECIP_UNITS     = "mm"
-_PRECIP_LONG_NAME = ("daily expected precipitation: "
-                     "wet-day probability × gamma-fitted conditional mean")
+_PRECIP_UNITS = "mm"
+# long_name and definition of precip_mm, by the source actually used
+_PRECIP_FROM_BLEND = (
+    "daily precipitation: blend of seasonal quantile-mapped CERRA and the "
+    "occurrence x Gamma-mean model (precip_best_eqm)",
+    "precip_best_eqm = 0.6 * QM_seasonal(CERRA -> obs) + 0.4 * occ_prob * precip_mean",
+)
+_PRECIP_FROM_GAMMA = (
+    "daily expected precipitation: wet-day probability x gamma-fitted conditional mean",
+    "precip_occurrence_prob * E[P | wet] (gamma-fitted from p50/p90)",
+)
 
 # ---------------------------------------------------------------------------
 # Gamma lookup table for _gamma_conditional_mean
@@ -259,13 +268,8 @@ def run_post_processing(mode: str) -> None:
 
 
 def normalize_mode(mode: str) -> str:
-    """
-    Normalise the mode string.  Accepts 'daily_values' as an alias for 'daily'
-    (matches the old config key name) and raises ValueError for invalid inputs.
-    """
+    """Normalise the mode string; raise ValueError for invalid inputs."""
     value = str(mode).strip().lower()
-    if value == "daily_values":
-        value = "daily"
     if value not in _VALID_MODES:
         raise ValueError(
             f"POSTPROCESS_MODE must be one of {sorted(_VALID_MODES)}; got {mode!r}")
@@ -282,10 +286,9 @@ def write_daily_values(source: zarr.Group, output_path: Path) -> zarr.Group:
 
     Reads coordinate arrays (time, lat, lon, elevation_m) and each variable
     from _DAILY_VALUE_DEFINITIONS, then computes precipitation via the
-    two-part gamma model.
+    production blend precip_best_eqm (or the two-part gamma fallback).
 
-    The output Zarr uses the same Zstandard-5 compression and (365, 50)
-    chunking as the source, for compatibility with downstream analysis.
+    The output Zarr uses predict.py's compression and chunking.
 
     Returns the opened daily Zarr group (mode="w", then implicitly readable).
     """
@@ -297,17 +300,13 @@ def write_daily_values(source: zarr.Group, output_path: Path) -> zarr.Group:
     elevation = source["elevation_m"][:] if "elevation_m" in source else None
     n_times   = len(time)
     n_points  = len(lat)
-    data_chunks = (min(n_times, _ZARR_CHUNKS[0]), min(n_points, _ZARR_CHUNKS[1]))
+    data_chunks = (min(n_times, ZARR_CHUNKS[0]), min(n_points, ZARR_CHUNKS[1]))
 
     daily = zarr.open(str(output_path), mode="w")
     daily.attrs["source_zarr"]           = str(POSTPROCESS_SOURCE_ZARR)
-    daily.attrs["precip_mm_definition"]  = (
-        "precip_best_eqm (frequency-anchored EQM) if present, "
-        "else precip_occurrence_prob * E[P|wet]"
-    )
 
     # --- Coordinate variables ------------------------------------------------
-    create_1d_dataset(daily, "time", time, "int64", min(n_times, _ZARR_CHUNKS[0]))
+    create_1d_dataset(daily, "time", time, "int64", min(n_times, ZARR_CHUNKS[0]))
     daily["time"].attrs.update(dict(source["time"].attrs))
     daily["time"].attrs["_ARRAY_DIMENSIONS"] = ["time"]
 
@@ -337,14 +336,13 @@ def write_daily_values(source: zarr.Group, output_path: Path) -> zarr.Group:
         })
 
     # --- Precipitation: final daily total ------------------------------------
-    # Prefer the frequency-anchored EQM correction (precip_best_eqm) written by
-    # predict.py — it restores annual totals and extreme frequency that the raw
-    # two-part model compresses.  Fall back to the two-part expected value
-    # E[P] = P(wet) × E[P | wet] when EQM output is not present in the source.
+    # Prefer the production blend (precip_best_eqm) written by predict.py — it
+    # restores the annual totals and extremes that the raw two-part model
+    # compresses.  Fall back to the two-part expected value
+    # E[P] = P(wet) × E[P | wet] when the blend is not present in the source.
     if "precip_best_eqm" in source:
         precip = np.asarray(source["precip_best_eqm"][:], dtype="float32")
-        precip = np.nan_to_num(precip, nan=0.0)
-        precip_def = "precip_best_eqm (frequency-anchored EQM correction)"
+        long_name, precip_def = _PRECIP_FROM_BLEND
     else:
         require_array(source, "precip_occurrence_prob")
         require_array(source, "precip_p50")
@@ -353,12 +351,13 @@ def write_daily_values(source: zarr.Group, output_path: Path) -> zarr.Group:
             source["precip_occurrence_prob"][:]
             * _gamma_conditional_mean(source["precip_p50"][:], source["precip_p90"][:])
         ).astype("float32")
-        precip_def = "precip_occurrence_prob * E[P | wet] (gamma-fitted from p50/p90)"
+        long_name, precip_def = _PRECIP_FROM_GAMMA
 
+    daily.attrs["precip_mm_definition"] = precip_def
     create_2d_dataset(daily, "precip_mm", precip, data_chunks)
     daily["precip_mm"].attrs.update({
         "units":             _PRECIP_UNITS,
-        "long_name":         _PRECIP_LONG_NAME,
+        "long_name":         long_name,
         "definition":        precip_def,
         "_ARRAY_DIMENSIONS": ["time", "point"],
     })
@@ -381,7 +380,7 @@ def create_1d_dataset(
     """Write a 1-D coordinate array to a Zarr store with standard compression."""
     store.create_dataset(
         name, data=data, dtype=dtype,
-        chunks=(chunk_size,), compressor=_COMPRESSOR,
+        chunks=(chunk_size,), compressor=ZARR_COMPRESSOR,
     )
 
 
@@ -394,7 +393,7 @@ def create_2d_dataset(
     """Write a 2-D (time × point) data array to a Zarr store as float32."""
     store.create_dataset(
         name, data=data, dtype="float32",
-        chunks=chunks, compressor=_COMPRESSOR,
+        chunks=chunks, compressor=ZARR_COMPRESSOR,
     )
 
 
@@ -504,10 +503,18 @@ def average_annual_days_above(
 
     Counts days exceeding the threshold within each year, then averages
     across years.  Returns a 1-D array of shape (n_points,).
+
+    The count is taken over the finite days and scaled to the year's length,
+    so a missing day is not counted as a day below the threshold; without
+    missing days this is the plain count.
     """
-    annual_counts = [
-        np.sum(values[years == year] > threshold, axis=0) for year in unique_years
-    ]
+    annual_counts = []
+    for year in unique_years:
+        v = values[years == year]
+        n_finite = np.isfinite(v).sum(axis=0)
+        exceed = np.sum(v > threshold, axis=0)
+        annual_counts.append(np.divide(exceed * len(v), n_finite,
+                                       out=np.full(v.shape[1], np.nan), where=n_finite > 0))
     return np.mean(np.stack(annual_counts, axis=0), axis=0)
 
 
@@ -564,56 +571,6 @@ def plot_grid(
 
     fig.savefig(output_path, dpi=180)
     plt.close(fig)
-
-
-def values_to_grid(
-    lon: np.ndarray,
-    lat: np.ndarray,
-    values: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Map 1-D (lon, lat, values) point arrays onto a 2-D regular grid.
-
-    The Delos grid is assumed to lie on a regular lat/lon mesh; unique
-    coordinate values are rounded to 9 decimal places before constructing
-    the index to avoid floating-point equality mismatches.
-
-    Returns (lon_centers, lat_centers, grid) where grid has shape
-    (n_lats, n_lons) and NaN in cells with no data point.
-    """
-    lon_centers = np.unique(np.round(lon, 9))
-    lat_centers = np.unique(np.round(lat, 9))
-    grid = np.full((len(lat_centers), len(lon_centers)), np.nan, dtype=float)
-
-    lon_index = {value: index for index, value in enumerate(lon_centers)}
-    lat_index = {value: index for index, value in enumerate(lat_centers)}
-    for x, y, value in zip(np.round(lon, 9), np.round(lat, 9), values):
-        grid[lat_index[y], lon_index[x]] = value
-
-    return lon_centers, lat_centers, grid
-
-
-def edges_from_centers(centers: np.ndarray) -> np.ndarray:
-    """
-    Compute cell-edge coordinates from cell-centre coordinates.
-
-    For n centres, returns n+1 edges by placing midpoints between consecutive
-    centres and extrapolating half a cell-width at each end.  Required by
-    pcolormesh (which expects edges, not centres) to avoid off-by-half-cell
-    alignment.
-
-    Edge: │    │    │    │
-    Ctr:  · 0  · 1  · 2  ·  (3 centres → 4 edges)
-    """
-    centers = np.asarray(centers, dtype=float)
-    if len(centers) == 1:
-        return np.array([centers[0] - 0.5, centers[0] + 0.5])
-
-    edges        = np.empty(len(centers) + 1, dtype=float)
-    edges[1:-1]  = (centers[:-1] + centers[1:]) / 2.0
-    edges[0]     = centers[0] - (centers[1] - centers[0]) / 2.0
-    edges[-1]    = centers[-1] + (centers[-1] - centers[-2]) / 2.0
-    return edges
 
 
 def summary_row(

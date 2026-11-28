@@ -39,6 +39,11 @@ USAGE
   python download_land_masks.py --skip-cerra        # only CORDEX masks
   python download_land_masks.py --skip-cordex       # only CERRA mask
   python download_land_masks.py --model ICHEC-EC-EARTH_DMI-HIRHAM5
+
+Every requested mask is attempted; if any download fails the script lists
+the failures and exits non-zero. Each file is downloaded to <target>.part and
+renamed when complete, so an interrupted run never leaves a truncated mask
+that a later run would skip as existing.
 """
 
 from __future__ import annotations
@@ -56,11 +61,12 @@ LAND_MASK_DIR = Path(__file__).resolve().parent
 # CERRA land-sea mask
 # ---------------------------------------------------------------------------
 
-def download_cerra_lsm(client: cdsapi.Client, out_dir: Path, force: bool = False) -> None:
+def download_cerra_lsm(client: cdsapi.Client, out_dir: Path, force: bool = False) -> bool:
+    """Download the CERRA mask; True when it is on disk afterwards."""
     out_path = out_dir / "cerra_lsm.nc"
     if out_path.exists() and not force:
         print(f"  SKIP (exists): {out_path.name}")
-        return
+        return True
 
     print("Downloading CERRA land-sea mask ...")
 
@@ -85,11 +91,10 @@ def download_cerra_lsm(client: cdsapi.Client, out_dir: Path, force: bool = False
 
     for i, req in enumerate(attempts):
         try:
-            client.retrieve("reanalysis-cerra-land", req, str(out_path))
-            out_path = _unzip_if_needed(out_path)
+            _retrieve_to(client, "reanalysis-cerra-land", req, out_path)
             print(f"  Saved: {out_path.name}")
             _verify_nc(out_path, expected_vars=["lsm", "land_sea_mask"])
-            return
+            return True
         except Exception as exc:
             if out_path.exists():
                 out_path.unlink()
@@ -97,6 +102,7 @@ def download_cerra_lsm(client: cdsapi.Client, out_dir: Path, force: bool = False
                 print(f"  Attempt {i + 1} failed ({exc}), retrying ...")
             else:
                 print(f"  ERROR: all attempts failed: {exc}")
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -160,11 +166,12 @@ def download_cordex_sftlf(
     params: dict[str, str],
     out_dir: Path,
     force: bool = False,
-) -> None:
+) -> bool:
+    """Download one model's sftlf; True when it is on disk afterwards."""
     out_path = out_dir / f"sftlf_{model_name}.nc"
     if out_path.exists() and not force:
         print(f"  SKIP (exists): {out_path.name}")
-        return
+        return True
 
     print(f"Downloading CORDEX sftlf for {model_name} ...")
 
@@ -183,19 +190,36 @@ def download_cordex_sftlf(
     }
 
     try:
-        client.retrieve("projections-cordex-domains-single-levels", req, str(out_path))
-        out_path = _unzip_if_needed(out_path)
+        _retrieve_to(client, "projections-cordex-domains-single-levels", req, out_path)
         print(f"  Saved: {out_path.name}")
         _verify_nc(out_path, expected_vars=["sftlf", "land_area_fraction"])
+        return True
     except Exception as exc:
         if out_path.exists():
             out_path.unlink()
         print(f"  ERROR: {model_name}: {exc}")
+        return False
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _retrieve_to(client: cdsapi.Client, dataset: str, request: dict, out_path: Path) -> None:
+    """
+    Download (and unzip) into <out_path>.part, renamed to out_path only when
+    complete; a stale .part is deleted first and a failure leaves neither file.
+    (cerra_data.retrieve_to does the same; the scripts run standalone, so each
+    keeps its own copy.)
+    """
+    part = out_path.with_name(out_path.name + ".part")
+    part.unlink(missing_ok=True)
+    try:
+        client.retrieve(dataset, request, str(part))
+        _unzip_if_needed(part).replace(out_path)
+    finally:
+        part.unlink(missing_ok=True)
+
 
 def _unzip_if_needed(path: Path) -> Path:
     """If path is a zip, extract the single .nc inside and replace the zip."""
@@ -260,9 +284,11 @@ def main() -> None:
     print(f"Output directory: {out_dir}\n")
 
     client = cdsapi.Client()
+    failed: list[str] = []
 
     if not args.skip_cerra:
-        download_cerra_lsm(client, out_dir, force=args.force)
+        if not download_cerra_lsm(client, out_dir, force=args.force):
+            failed.append("CERRA land-sea mask")
         print()
 
     if not args.skip_cordex:
@@ -276,9 +302,15 @@ def main() -> None:
             models = {args.model: models[args.model]}
 
         for model_name, params in models.items():
-            download_cordex_sftlf(client, model_name, params, out_dir, force=args.force)
+            if not download_cordex_sftlf(client, model_name, params, out_dir, force=args.force):
+                failed.append(f"sftlf {model_name}")
             print()
 
+    if failed:
+        print(f"{len(failed)} download(s) failed:")
+        for name in failed:
+            print(f"  - {name}")
+        sys.exit(1)
     print("Done.")
 
 

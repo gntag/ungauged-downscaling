@@ -34,6 +34,9 @@ When a target's nearest CERRA cell is classified as sea (LSM < 0.5), the
 patch is built from the nearest *land* cells instead of the geometrically
 nearest cells.  Practically, this means the interpolated value at Delos
 reflects the nearest land surface conditions rather than the surrounding sea.
+extract_cerra_static takes cerra_elev_m and the terrain aspect from the same
+cells, so delta_elev_m describes the terrain the predictors come from.
+Extraction stops when the mask file is missing.
 
 ANALYSIS vs FORECAST VARIABLES
 -------------------------------
@@ -76,14 +79,17 @@ import xarray as xr
 from scipy.interpolate import CloughTocher2DInterpolator
 from scipy.spatial import Delaunay, KDTree
 
-# Offset for converting Kelvin to Celsius (CERRA t2m is stored in K)
-_KELVIN_OFFSET = 273.15
+from downscaling.config import KELVIN_OFFSET
 
 # Dimensions of the square patch assembled around each target location.
 # A 4×4 patch gives 16 points, which is the minimum for C1-cubic interpolation
 # with CloughTocher2DInterpolator (needs at least 4 non-collinear points).
 _PATCH_SIZE = 4
 _N_PATCH    = _PATCH_SIZE * _PATCH_SIZE   # = 16 grid cells per target
+
+# Candidate cells searched for land around a sea target, in both extraction
+# modes: ~100 km of 5 km CERRA cells is ~500, scanned 16-fold for coastlines.
+_LAND_SEARCH = _N_PATCH * 500
 
 # ---------------------------------------------------------------------------
 # CERRA analysis variables
@@ -94,7 +100,7 @@ _N_PATCH    = _PATCH_SIZE * _PATCH_SIZE   # = 16 grid cells per target
 # - unit_conversion_fn: applied element-wise to the raw array before aggregation
 # - daily_aggregations: which daily statistics to compute ("mean", "min", "max")
 _ANALYSIS_VARS = {
-    "t2m":  ("2m_temperature",       "t2m",    lambda x: x - _KELVIN_OFFSET, ["mean", "min", "max"]),
+    "t2m":  ("2m_temperature",       "t2m",    lambda x: x - KELVIN_OFFSET,  ["mean", "min", "max"]),
     "r2":   ("2m_relative_humidity", "r2",     lambda x: x,                   ["mean"]),
     "si10": ("10m_wind_speed",       "si10",   lambda x: x,                   ["mean"]),
     # wdir10 is downloaded so u10/v10 can be derived; not exposed as an output column.
@@ -126,8 +132,8 @@ _FORECAST_OUT = {
     "fg10": "cerra_gust",
 }
 
-# Module-level LSM cache: populated on the first call to _load_lsm()
-_lsm_cache: np.ndarray | None = None
+# Land-sea masks already read, by path: populated by _load_lsm()
+_lsm_cache: dict[Path, np.ndarray] = {}
 
 
 def _load_lsm(lsm_path: Path) -> np.ndarray:
@@ -137,16 +143,37 @@ def _load_lsm(lsm_path: Path) -> np.ndarray:
     Reads the first time slice of the 'lsm' variable (shape ny × nx) and
     flattens it to (ny*nx,).  Values >= 0.5 are considered land (True).
 
-    Results are cached in _lsm_cache so the file is only read once per
-    process, regardless of how many times extract_all() is called.
+    Cached per path, so each file is read once per process however many
+    times extract_all() or extract_cerra_static() run.
     """
-    global _lsm_cache
-    if _lsm_cache is not None:
-        return _lsm_cache
-    with xr.open_dataset(lsm_path, engine="netcdf4") as ds:
-        lsm2d = ds["lsm"].values[0]  # drop the single time dimension → (ny, nx)
-    _lsm_cache = (lsm2d >= 0.5).ravel()   # True = land
-    return _lsm_cache
+    lsm_path = Path(lsm_path)
+    if lsm_path not in _lsm_cache:
+        with xr.open_dataset(lsm_path, engine="netcdf4") as ds:
+            lsm2d = ds["lsm"].values[0]  # drop the single time dimension → (ny, nx)
+        _lsm_cache[lsm_path] = (lsm2d >= 0.5).ravel()   # True = land
+    return _lsm_cache[lsm_path]
+
+
+def _land_mask(shape: tuple[int, int]) -> np.ndarray:
+    """
+    The flat land mask (config.LSM_PATH) for a CERRA grid of ``shape``.
+
+    Raises when the file is absent: without it, targets in sea cells would get
+    sea-surface predictors, and the id-keyed cache would keep them for good.
+    """
+    from downscaling.config import LSM_PATH
+    if not Path(LSM_PATH).exists():
+        raise FileNotFoundError(
+            f"CERRA land-sea mask not found at {LSM_PATH}; "
+            "run land_mask/download_land_masks.py."
+        )
+    is_land_flat = _load_lsm(LSM_PATH)
+    if is_land_flat.size != shape[0] * shape[1]:
+        raise ValueError(
+            f"Land-sea mask {LSM_PATH} has {is_land_flat.size} cells; "
+            f"the CERRA grid has {shape[0]}x{shape[1]}."
+        )
+    return is_land_flat
 
 
 def extract_all(
@@ -180,6 +207,8 @@ def extract_all(
       cerra_u10, cerra_v10, cerra_precip, cerra_gust
     One row per (location id, calendar day).
     cerra_u10/v10 are derived from cerra_wind × wdir10 (see module docstring).
+    Raises FileNotFoundError when a variable's year folder or yearly file is
+    missing, rather than returning a table without that year.
 
     IMPLEMENTATION NOTES
     --------------------
@@ -192,17 +221,16 @@ def extract_all(
     # --- Stage 1: read CERRA grid coordinates from a representative file ----
     # We only need one file to get the lat/lon grid — all CERRA files share
     # the same grid topology.
-    sample = next((Path(cerra_dir) / "2m_temperature" / str(year_start)).glob("*.nc"))
+    sample = next((Path(cerra_dir) / "2m_temperature" / str(year_start)).glob("*.nc"), None)
+    if sample is None:
+        raise FileNotFoundError(f"CERRA t2m: no files for {year_start} under {cerra_dir}")
     lat2d, lon2d = _load_grid(sample)
     ny, nx = lat2d.shape
 
     # --- Stage 2: precompute per-target spatial lookup ----------------------
     target_ll = locations[["lat", "lon"]].values   # (N_locs, 2)
 
-    # Load the CERRA LSM if available; if the file is missing, all targets
-    # are treated as land (no LSM-aware island patching).
-    from downscaling.config import LSM_PATH
-    is_land_flat = _load_lsm(LSM_PATH) if LSM_PATH.exists() else None
+    is_land_flat = _land_mask(lat2d.shape)
 
     loc_ids = locations["id"].values
 
@@ -240,12 +268,15 @@ def extract_all(
         merged = ana.merge(fct, on=["id", "date"], how="outer") if not fct.empty else ana
         yearly.append(merged)
 
-    return (
-        pd.concat(yearly, ignore_index=True)
-        .drop_duplicates(subset=["id", "date"])   # defensive: remove stale cache duplicates
-        .sort_values(["id", "date"])
-        .reset_index(drop=True)
-    )
+    # Each year's files cover exactly that year's days (monthly analysis files
+    # end at 21 Z on the month's last day; the yearly forecast file runs from
+    # 1 January 01 Z to the next 1 January 00 Z, which closes 31 December), so
+    # a repeated (id, date) means overlapping input files, not a boundary.
+    result = pd.concat(yearly, ignore_index=True)
+    if result.duplicated(subset=["id", "date"]).any():
+        raise ValueError("CERRA extraction produced repeated (id, date) rows: "
+                         "the input files overlap in time")
+    return result.sort_values(["id", "date"]).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -300,64 +331,79 @@ def _precompute_patches(
     underweighted at high latitudes, leading to incorrect nearest-neighbour
     selection.
     """
-    ny, nx        = lat2d.shape
-    flat_lats     = lat2d.ravel()
-    flat_lons     = lon2d.ravel()
-    # Scale factor converts longitude degrees to approximately the same
-    # angular distance as latitude degrees at the domain's mean latitude.
-    cos_lat = np.cos(np.radians(float(np.mean(flat_lats))))
-    tree    = KDTree(np.column_stack([flat_lats, flat_lons * cos_lat]))
-    half    = _PATCH_SIZE // 2    # = 2 cells on each side of the nearest cell
+    flat_lats, flat_lons = lat2d.ravel(), lon2d.ravel()
+    tree, cos_lat = _grid_tree(lat2d, lon2d)
     results = []
 
     for lat, lon in target_latlons:
-        q                = [lat, lon * cos_lat]   # query point in scaled space
-        use_land_filter  = False
-
-        # Check whether the nearest grid cell is a sea cell.
-        # If so, switch to LSM-aware land-cell patching.
-        if is_land_flat is not None:
-            _, nearest_idx  = tree.query(q)
-            use_land_filter = not bool(is_land_flat[nearest_idx])
-
-        if use_land_filter:
-            # --- LSM-aware patch: nearest _N_PATCH land cells ----------------
-            # Search through up to ~100 km radius worth of candidates.
-            # At 5 km CERRA spacing that is about 500 grid cells, but we scan
-            # _N_PATCH * 500 candidates to be safe near coastlines.
-            k_cand    = min(_N_PATCH * 500, ny * nx)
-            _, flat_idxs = tree.query(q, k=k_cand)
-            # Keep only land cells, take the closest _N_PATCH of them.
-            chosen = flat_idxs[is_land_flat[flat_idxs]][:_N_PATCH]
-            if len(chosen) < 4:
-                # CloughTocher2D requires at least 4 non-collinear points.
-                raise RuntimeError(
-                    'Too few land cells ({}) found near target ({:.4f}, {:.4f}) '
-                    'within {} candidates. Check that the land mask covers this '
-                    'location.'.format(len(chosen), lat, lon, k_cand)
-                )
-        else:
-            # --- Standard patch: 4×4 block around the nearest grid cell ------
-            _, flat_idx = tree.query(q)
-            y0, x0      = np.unravel_index(flat_idx, (ny, nx))
-            # Clamp the patch to stay inside the grid boundaries.
-            y_start = max(0, y0 - half)
-            x_start = max(0, x0 - half)
-            y_end   = min(ny, y_start + _PATCH_SIZE)
-            x_end   = min(nx, x_start + _PATCH_SIZE)
-            ys      = np.arange(y_start, y_end)
-            xs      = np.arange(x_start, x_end)
-            rows_2d, cols_2d = np.meshgrid(ys, xs, indexing='ij')
-            chosen   = np.ravel_multi_index((rows_2d.ravel(), cols_2d.ravel()), (ny, nx))
-
-        rows, cols = np.unravel_index(chosen, (ny, nx))
-        patch_lat  = flat_lats[chosen]
-        patch_lon  = flat_lons[chosen]
+        chosen = _patch_cells(tree, cos_lat, lat, lon, lat2d.shape, is_land_flat)
+        rows, cols = np.unravel_index(chosen, lat2d.shape)
         # Build Delaunay triangulation once; re-used for every time step.
-        tri = Delaunay(np.column_stack([patch_lat, patch_lon]))
+        tri = Delaunay(np.column_stack([flat_lats[chosen], flat_lons[chosen]]))
         results.append((rows, cols, tri, np.array([lat, lon])))
 
     return results
+
+
+def _grid_tree(lat2d: np.ndarray, lon2d: np.ndarray) -> tuple[KDTree, float]:
+    """KDTree over the grid in (lat, lon·cos(mean lat)) space, and that cosine."""
+    cos_lat = np.cos(np.radians(float(np.mean(lat2d))))
+    return KDTree(np.column_stack([lat2d.ravel(), lon2d.ravel() * cos_lat])), cos_lat
+
+
+def _patch_cells(
+    tree: KDTree,
+    cos_lat: float,
+    lat: float,
+    lon: float,
+    shape: tuple[int, int],
+    is_land_flat: np.ndarray | None,
+) -> np.ndarray:
+    """
+    Flat indices of the cells a target's predictors come from: the 4×4 block
+    around the nearest cell, or the _N_PATCH nearest land cells when that
+    nearest cell is sea (island patching). extract_cerra_static takes the
+    terrain from the same cells, so cerra_elev_m describes the predictors.
+    """
+    ny, nx = shape
+    _, nearest = tree.query([lat, lon * cos_lat])
+    if is_land_flat is not None and not bool(is_land_flat[nearest]):
+        # CloughTocher2D needs at least 4 non-collinear points.
+        return _nearest_land_cells(tree, cos_lat, lat, lon, is_land_flat, _N_PATCH, min_found=4)
+
+    y0, x0 = np.unravel_index(nearest, shape)
+    half = _PATCH_SIZE // 2
+    y_start, x_start = max(0, y0 - half), max(0, x0 - half)
+    ys = np.arange(y_start, min(ny, y_start + _PATCH_SIZE))
+    xs = np.arange(x_start, min(nx, x_start + _PATCH_SIZE))
+    rows_2d, cols_2d = np.meshgrid(ys, xs, indexing="ij")
+    return np.ravel_multi_index((rows_2d.ravel(), cols_2d.ravel()), shape)
+
+
+def _nearest_land_cells(
+    tree: KDTree,
+    cos_lat: float,
+    lat: float,
+    lon: float,
+    is_land_flat: np.ndarray,
+    n: int,
+    min_found: int,
+) -> np.ndarray:
+    """
+    The n nearest land cells to (lat, lon) among the _LAND_SEARCH nearest cells.
+    Raises when fewer than min_found are land: a sea value standing in for
+    land is the corruption island patching exists to prevent.
+    """
+    k_cand = min(_LAND_SEARCH, len(is_land_flat))
+    _, flat_idxs = tree.query([lat, lon * cos_lat], k=k_cand)
+    chosen = flat_idxs[is_land_flat[flat_idxs]][:n]
+    if len(chosen) < min_found:
+        raise RuntimeError(
+            f"Too few land cells ({len(chosen)}) found near target "
+            f"({lat:.4f}, {lon:.4f}) within {k_cand} candidates. "
+            "Check that the land mask covers this location."
+        )
+    return chosen
 
 
 def _patch_bbox(
@@ -394,22 +440,15 @@ def _find_nearest_cells(
 
     Returns (nn_rows, nn_cols) integer arrays of shape (N_targets,).
     """
-    ny, nx    = lat2d.shape
-    cos_lat   = np.cos(np.radians(float(np.mean(lat2d))))
-    tree      = KDTree(np.column_stack([lat2d.ravel(), lon2d.ravel() * cos_lat]))
-    nn_rows   = np.empty(len(target_latlons), dtype=int)
-    nn_cols   = np.empty(len(target_latlons), dtype=int)
+    tree, cos_lat = _grid_tree(lat2d, lon2d)
+    nn_rows = np.empty(len(target_latlons), dtype=int)
+    nn_cols = np.empty(len(target_latlons), dtype=int)
 
     for i, (lat, lon) in enumerate(target_latlons):
-        q        = [lat, lon * cos_lat]
-        _, idx   = tree.query(q)
+        _, idx = tree.query([lat, lon * cos_lat])
         if is_land_flat is not None and not bool(is_land_flat[idx]):
-            k       = min(500, ny * nx)
-            _, cands = tree.query(q, k=k)
-            land    = cands[is_land_flat[cands]]
-            idx     = int(land[0]) if len(land) > 0 else int(idx)
-        r, c = np.unravel_index(int(idx), (ny, nx))
-        nn_rows[i], nn_cols[i] = r, c
+            idx = _nearest_land_cells(tree, cos_lat, lat, lon, is_land_flat, 1, min_found=1)[0]
+        nn_rows[i], nn_cols[i] = np.unravel_index(int(idx), lat2d.shape)
 
     return nn_rows, nn_cols
 
@@ -507,9 +546,6 @@ def _extract_analysis_year(
             Path(cerra_dir) / folder, year, var_name, conv_fn,
             rel_info, y_min, y_max, x_min, x_max,
         )
-        if times is None:
-            continue
-
         # Normalise timestamps to midnight so groupby-date aggregation is clean.
         dates  = pd.DatetimeIndex(times).normalize()
         # df_wide: rows = sub-daily times, columns = location ids
@@ -570,7 +606,7 @@ def _read_analysis_variable(
     conv_fn,
     rel_info: list,
     y_min: int, y_max: int, x_min: int, x_max: int,
-) -> tuple[pd.DatetimeIndex | None, np.ndarray | None]:
+) -> tuple[pd.DatetimeIndex, np.ndarray]:
     """
     Read all monthly NetCDF files for one analysis variable in one year.
 
@@ -582,12 +618,16 @@ def _read_analysis_variable(
       all_times : DatetimeIndex of length T (all sub-daily timestamps for the year)
       values    : (T, N_locations) float array after unit conversion and interpolation
     """
-    folder = var_dir / str(year)
-    if not folder.exists():
-        return None, None
+    # A missing year would vanish from the outer merge and then from every
+    # inner join downstream, so it stops the extraction instead.
+    files = sorted((var_dir / str(year)).glob("*.nc"))
+    if not files:
+        raise FileNotFoundError(
+            f"CERRA {var_name}: no files for {year} under {var_dir / str(year)}"
+        )
 
     times_chunks, val_chunks = [], []
-    for fpath in sorted(folder.glob("*.nc")):
+    for fpath in files:
         with xr.open_dataset(fpath, engine="netcdf4") as ds:
             # Read only the spatial sub-region to minimise memory usage.
             sub = (
@@ -607,13 +647,22 @@ def _read_analysis_variable(
         times_chunks.append(chunk_times)
         val_chunks.append(loc_vals)
 
-    if not times_chunks:
-        return None, None
-
     all_times = pd.DatetimeIndex(
         np.concatenate([np.asarray(t, dtype="datetime64[ns]") for t in times_chunks])
     )
+    _require_full_year(all_times, var_name, year)
     return all_times, np.concatenate(val_chunks, axis=0)
+
+
+def _require_full_year(times: pd.DatetimeIndex, var_name: str, year: int) -> None:
+    """
+    Raise unless ``times`` reach every month of ``year``: a missing monthly
+    file would otherwise become NaN rows for that one variable, which the
+    other variables' rows hide from any per-month check downstream.
+    """
+    missing = sorted(set(range(1, 13)) - set(times[times.year == year].month))
+    if missing:
+        raise FileNotFoundError(f"CERRA {var_name}: {year} has no data for months {missing}")
 
 
 # ---------------------------------------------------------------------------
@@ -651,7 +700,7 @@ def _extract_forecast_year(
     for nc_key, (folder, var_name, agg) in _FORECAST_VARS.items():
         fpath = Path(cerra_dir) / folder / f"{folder}_{year}.nc"
         if not fpath.exists():
-            continue
+            raise FileNotFoundError(f"CERRA {var_name}: no file for {year} ({fpath})")
 
         with xr.open_dataset(fpath, engine="netcdf4") as ds:
             # Slice to the minimal sub-region to reduce memory.
@@ -661,6 +710,7 @@ def _extract_forecast_year(
                 .values.astype(float)   # (T_all, H_sub, W_sub)
             )
             valid_times = pd.DatetimeIndex(ds.valid_time.values)
+        _require_full_year(valid_times, var_name, year)
 
         # Interpolate all locations: (T_all, N_locs)
         values = np.column_stack(
@@ -673,11 +723,8 @@ def _extract_forecast_year(
             mask    = valid_times.hour == 0
             dates   = (valid_times[mask] - pd.Timedelta(days=1)).normalize()
             df_wide = pd.DataFrame(values[mask], index=dates, columns=loc_ids)
-        elif agg == "daily_max":
+        else:  # daily_max
             dates, vals2d = _daily_max_from_forecast(valid_times, values)
-            df_wide = pd.DataFrame(vals2d, index=dates, columns=loc_ids)
-        else:  # daily_mean
-            dates, vals2d = _daily_mean_from_forecast(valid_times, values)
             df_wide = pd.DataFrame(vals2d, index=dates, columns=loc_ids)
 
         df_wide.index.name = "date"
@@ -736,31 +783,6 @@ def _daily_max_from_forecast(
     return pd.DatetimeIndex(daily.index), daily.values
 
 
-def _daily_mean_from_forecast(
-    valid_times: pd.DatetimeIndex,
-    values: np.ndarray,
-) -> tuple[pd.DatetimeIndex, np.ndarray]:
-    """
-    Aggregate sub-daily forecast values to daily mean.
-
-    Uses the same date-assignment logic as _daily_max_from_forecast: steps at
-    00:00 Z are attributed to the previous calendar day.
-    """
-    init_dates = np.where(
-        valid_times.hour != 0,
-        valid_times.floor("D").values,
-        (valid_times - pd.Timedelta(days=1)).floor("D").values,
-    )
-    idx = pd.DatetimeIndex(init_dates)
-
-    if values.ndim == 1:
-        daily = pd.Series(values, index=idx).groupby(level=0).mean()
-        return pd.DatetimeIndex(daily.index), daily.values
-
-    daily = pd.DataFrame(values, index=idx).groupby(level=0).mean()
-    return pd.DatetimeIndex(daily.index), daily.values
-
-
 # ---------------------------------------------------------------------------
 # Static CERRA terrain features (orography-derived, time-invariant)
 # ---------------------------------------------------------------------------
@@ -774,15 +796,20 @@ def extract_cerra_static(
 
     Features returned
     -----------------
-    cerra_elev_m    : CERRA terrain elevation (m) at each location, estimated as
-                      the mean of the 4×4 interpolation patch cells.  Used to
-                      compute delta_elev_m = target_elevation - cerra_elev_m.
+    cerra_elev_m    : CERRA terrain elevation (m) at each location: the mean
+                      over the cells extract_all interpolates the predictors
+                      from (the 4×4 block, or the 16 nearest land cells when
+                      the nearest cell is sea).  Used to compute
+                      delta_elev_m = target_elevation - cerra_elev_m.
 
-    cerra_northness : cos(terrain_aspect) from the CERRA orography gradient.
-                      +1 = north-facing slope, −1 = south-facing slope.
-                      Encodes differential solar radiation and Meltemi exposure.
+    cerra_northness : northward component of the direction the CERRA terrain
+                      faces (downslope), from the orography gradient
+                      (geo_features.aspect_components, the same convention as
+                      dem_northness).  +1 = north-facing, −1 = south-facing,
+                      0 = flat.  Encodes differential solar radiation and
+                      Meltemi exposure.
 
-    cerra_eastness  : sin(terrain_aspect) from the CERRA orography gradient.
+    cerra_eastness  : eastward component of the facing direction.
                       +1 = east-facing slope, −1 = west-facing slope.
 
     Parameters
@@ -794,26 +821,16 @@ def extract_cerra_static(
     Returns
     -------
     DataFrame with columns: id, cerra_elev_m, cerra_northness, cerra_eastness.
-    If the orography file is absent, returns a DataFrame of zeros for graceful
-    degradation (the pipeline can still run without delta-elevation correction).
+    Raises FileNotFoundError when the orography or the land-sea mask is
+    absent: zeroed or sea-contaminated features would be cached for good.
     """
     orog_path = Path(cerra_dir) / "orography" / "cerra_orography.nc"
 
     if not orog_path.exists():
-        import warnings
-        warnings.warn(
-            f"CERRA orography not found at {orog_path}. "
-            "cerra_elev_m, cerra_northness, cerra_eastness will be zero. "
-            "Run cerra_data.py to download the orography.",
-            stacklevel=2,
+        # Zeroed static features would be cached for good, so this stops.
+        raise FileNotFoundError(
+            f"CERRA orography not found at {orog_path}; run cerra_data.py to download it."
         )
-        n = len(locations)
-        return pd.DataFrame({
-            "id":               locations["id"].values,
-            "cerra_elev_m":    np.zeros(n, dtype=np.float32),
-            "cerra_northness": np.zeros(n, dtype=np.float32),
-            "cerra_eastness":  np.zeros(n, dtype=np.float32),
-        })
 
     with xr.open_dataset(orog_path, engine="netcdf4") as ds:
         # CERRA stores orography as 'orog' in metres (time-invariant; drop time dim)
@@ -823,56 +840,84 @@ def extract_cerra_static(
         if orog2d.ndim == 3:
             orog2d = orog2d[0]
         orog2d   = orog2d.astype(np.float32)
-        # If geopotential (J/kg) is stored instead of metres, divide by g
-        if orog2d.max() > 10_000:
+        if _is_geopotential(ds[orog_var].attrs.get("units"), orog2d):
             orog2d /= 9.80665
         lat2d = ds["latitude"].values
         lon2d = ds["longitude"].values
 
-    ny, nx = lat2d.shape
-    cos_lat = np.cos(np.radians(float(np.mean(lat2d))))
-    tree    = KDTree(np.column_stack([lat2d.ravel(), lon2d.ravel() * cos_lat]))
-
-    # Pixel spacing in degrees (approximate) for gradient scaling
-    dlat = np.abs(float(np.mean(np.diff(lat2d[:, 0]))))
-    dlon = np.abs(float(np.mean(np.diff(lon2d[0, :]))))
-    # Convert to approximate metres at the domain mean latitude
-    dy_m = dlat * 111_320.0
-    dx_m = dlon * 111_320.0* cos_lat
-
-    # Gradient of the CERRA orography in metres-per-metre
-    # np.gradient returns (d/drow, d/dcol); rows increase southward so
-    # the northward gradient is -d/drow.
-    grad_row, grad_col = np.gradient(orog2d)
-    dz_dy_north =  -grad_row / dy_m   # northward slope (m/m)
-    dz_dx_east  =   grad_col / dx_m   # eastward slope  (m/m)
-
-    # Aspect measured clockwise from north; arctan2(east, north) convention
-    aspect = np.arctan2(dz_dx_east, dz_dy_north)
-    northness_2d = np.cos(aspect).astype(np.float32)
-    eastness_2d  = np.sin(aspect).astype(np.float32)
-
-    target_ll = locations[["lat", "lon"]].values
-    half = _PATCH_SIZE // 2
+    tree, cos_lat = _grid_tree(lat2d, lon2d)
+    is_land_flat = _land_mask(lat2d.shape)
+    northness_2d, eastness_2d = _orography_aspect(orog2d, lat2d, lon2d)
+    elev, north, east = orog2d.ravel(), northness_2d.ravel(), eastness_2d.ravel()
+    # CERRA sea orography is metres of noise (1st-99th percentile -6 to +10 m)
+    # whose gradient still yields full unit vectors. The sea is flat, so its
+    # cells count as aspect 0: a block that is partly sea gets a
+    # proportionally weaker aspect, rather than the full aspect of its few
+    # land cells.
+    north = np.where(is_land_flat, north, 0.0)
+    east = np.where(is_land_flat, east, 0.0)
 
     records = []
-    for loc_id, (lat, lon) in zip(locations["id"].values, target_ll):
-        q = [lat, lon * cos_lat]
-        _, flat_idx = tree.query(q)
-        y0, x0 = np.unravel_index(flat_idx, (ny, nx))
-
-        y_start = max(0, y0 - half);  y_end = min(ny, y_start + _PATCH_SIZE)
-        x_start = max(0, x0 - half);  x_end = min(nx, x_start + _PATCH_SIZE)
-
-        patch_elev      = orog2d[y_start:y_end, x_start:x_end]
-        patch_northness = northness_2d[y_start:y_end, x_start:x_end]
-        patch_eastness  = eastness_2d[y_start:y_end, x_start:x_end]
-
+    for loc_id, lat, lon in zip(locations["id"].values, locations["lat"], locations["lon"]):
+        cells = _patch_cells(tree, cos_lat, lat, lon, lat2d.shape, is_land_flat)
         records.append({
-            "id":               loc_id,
-            "cerra_elev_m":    float(np.nanmean(patch_elev)),
-            "cerra_northness": float(np.nanmean(patch_northness)),
-            "cerra_eastness":  float(np.nanmean(patch_eastness)),
+            "id":              loc_id,
+            "cerra_elev_m":    float(np.nanmean(elev[cells])),
+            "cerra_northness": float(np.nanmean(north[cells])),
+            "cerra_eastness":  float(np.nanmean(east[cells])),
         })
 
     return pd.DataFrame(records)
+
+
+# Units of a geopotential field (m² s⁻², i.e. J/kg) rather than a height in m.
+_GEOPOTENTIAL_UNITS = {"m**2 s**-2", "m2 s-2", "m^2 s^-2", "m2/s2", "J kg**-1", "J kg-1", "J/kg"}
+
+
+def _is_geopotential(units: str | None, orog2d: np.ndarray) -> bool:
+    """
+    True when the orography holds geopotential, to be divided by g. The units
+    attribute decides (the CERRA file says "m"); without one, no terrain on
+    the domain is above 10 km, so a larger value can only be geopotential.
+    """
+    if units is not None:
+        return units.strip() in _GEOPOTENTIAL_UNITS
+    return float(np.nanmax(orog2d)) > 10_000
+
+
+def _orography_aspect(
+    orog2d: np.ndarray,
+    lat2d: np.ndarray,
+    lon2d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Per-cell (northness, eastness) of the direction the CERRA terrain faces.
+
+    The CERRA grid is a Lambert projection whose rows run north and whose
+    longitudes wrap 360 -> 0 inside the domain, so neither the row order nor
+    a mean grid spacing can be assumed. Each cell's metric basis comes from
+    its own neighbours' lat/lon: J maps (row, col) steps to (east, north)
+    metres, and the elevation gradient in (east, north) solves
+    (dz/drow, dz/dcol) = J^T (dz/dE, dz/dN).
+    """
+    from downscaling.geo_features import aspect_components
+
+    m_per_deg = 111_320.0
+    # Longitudes relative to the domain centre are continuous across the wrap.
+    centre_lon = lon2d[lon2d.shape[0] // 2, lon2d.shape[1] // 2]
+    lon_rel = ((lon2d - centre_lon + 180.0) % 360.0) - 180.0
+
+    dlat_drow, dlat_dcol = np.gradient(lat2d)
+    dlon_drow, dlon_dcol = np.gradient(lon_rel)
+    dz_drow, dz_dcol = np.gradient(orog2d.astype(float))
+
+    cos_lat = np.cos(np.radians(lat2d))
+    de_drow, de_dcol = dlon_drow * m_per_deg * cos_lat, dlon_dcol * m_per_deg * cos_lat
+    dn_drow, dn_dcol = dlat_drow * m_per_deg, dlat_dcol * m_per_deg
+
+    det = de_drow * dn_dcol - dn_drow * de_dcol
+    dz_dx_east = (dn_dcol * dz_drow - dn_drow * dz_dcol) / det
+    dz_dy_north = (de_drow * dz_dcol - de_dcol * dz_drow) / det
+
+    northness, eastness = aspect_components(dz_dx_east, dz_dy_north)
+    return northness.astype(np.float32), eastness.astype(np.float32)

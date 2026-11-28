@@ -1,32 +1,16 @@
 """
 validation_config.py
 ====================
-Configuration for the LOOCV validation pipeline (run_loocv_validation.py).
-
-All paths and tunable constants live here.  Edit this file; do not hardcode
-values in run_loocv_validation.py.
+Thresholds, flags and environment groups of the legacy LOOCV script
+(run_loocv_validation.py, AGENTS.md §11.3). Paths, the calibration window
+(YEAR_START/YEAR_END) and the precipitation EQM settings are shared with the
+rest of the pipeline and live in downscaling/config.py.
 """
-from pathlib import Path
-
-from downscaling.config import ROOT, YEAR_START, YEAR_END
-
-# ---------------------------------------------------------------------------
-# Output directory for all validation artefacts
-# ---------------------------------------------------------------------------
-# VALIDATION_DIR = ROOT / "validation"
-VALIDATION_DIR = Path(r"E:\Dilos_Validation")
-
-# ---------------------------------------------------------------------------
-# Year range for CERRA extraction and LOOCV evaluation
-# ---------------------------------------------------------------------------
-# Defaults to the main pipeline calibration window (1985-2005).
-# Extend if you have CERRA data for more years.
-VAL_YEAR_START = YEAR_START
-VAL_YEAR_END   = YEAR_END
 
 # ---------------------------------------------------------------------------
 # Climate-event thresholds
 # ---------------------------------------------------------------------------
+# ETCCDI wet day for the indices; config.PRECIP_OCCURRENCE_MM (0.1 mm) is the occurrence threshold.
 WET_DAY_MM      = 1.0     # mm/day  — wet-day definition
 PR20_MM         = 20.0    # mm/day  — heavy precipitation
 PR50_MM         = 50.0    # mm/day  — very heavy precipitation
@@ -51,23 +35,11 @@ CACHE_OVERWRITE = False   # True: recompute Phase-1 cache files even if present
 ENV_LOOCV_OVERWRITE = False  # True: recompute env-LOOCV folds even if files exist
 
 # ---------------------------------------------------------------------------
-# Precipitation EQM (empirical quantile mapping) distribution correction
-# ---------------------------------------------------------------------------
-# Single source of truth lives in downscaling/config.py (shared with predict.py).
-from downscaling.config import (           # noqa: E402
-    PRECIP_EQM_ENABLE,
-    PRECIP_EQM_MIN_WET,
-    PRECIP_EQM_STEP_DAYS,
-    PRECIP_EQM_WET_MM,
-    PRECIP_EQM_WINDOW_DAYS,
-)
-
-# ---------------------------------------------------------------------------
 # Environment groups for cross-environment validation
 # ---------------------------------------------------------------------------
 # Each group defines a set of evaluation stations and a label.
-# Zone similarity weights are recomputed relative to each group's own station
-# features (not Delos), so the model is optimised for that environment type.
+# Zone similarity weights are measured against each held-out station itself
+# (not Delos), so the donors that resemble that environment weigh most.
 # Training always uses all available stations (n-1 per fold).
 #
 # ~6 stations per group, 24 total — keeps per-run cost ~20% of full LOOCV.

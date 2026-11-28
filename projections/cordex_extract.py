@@ -3,7 +3,7 @@
 cordex_extract.py
 =================
 Extract CORDEX EUR-11 daily climate variables to the Delos grid points
-using the same cubic spatial interpolation used for CERRA (cerra_extract.py).
+using the same cubic spatial interpolation used for CERRA (downscaling/cerra_extract.py).
 
 WHAT THIS SCRIPT DOES
 ---------------------
@@ -17,17 +17,20 @@ For each CORDEX GCM-RCM pair × scenario combination:
 
 CORDEX MODELS AND SCENARIOS
 ----------------------------
-Seven GCM-RCM pairs are processed (see config.CORDEX_ALL_MODELS):
-  historical  : 1950–2005  (or 1970–2005 for some models)
-  rcp45       : 2006–2100
-  rcp85       : 2006–2100
+Seven GCM-RCM pairs are processed (see config.CORDEX_ALL_MODELS), over the
+years of config.CORDEX_YEAR_RANGES (the archive holds more):
+  historical  : 1985–2005  (the EQM calibration period)
+  rcp45       : 2041–2100  (HadGEM2 runs end in 2099)
+  rcp85       : 2041–2100
 
 RELATIVE HUMIDITY HANDLING
 ---------------------------
 Two subsets of models differ in the available humidity variable:
   hurs models : hurs (near-surface relative humidity, %) is available directly.
-  huss models : only huss (specific humidity, kg/kg) and psl (surface pressure,
-                Pa) are available.  RH is derived via the Magnus formula:
+  huss models : only huss (specific humidity, kg/kg) and psl (sea-level
+                pressure, Pa) are available.  RH is derived via the Magnus
+                formula, with psl standing in for the surface pressure (Delos
+                is near sea level):
                   es = 611.2 · exp(17.67 · T_C / (T_C + 243.5))   [Pa]
                   e  = q · p / (0.622 + 0.378 · q)
                   RH = 100 · e / es
@@ -38,20 +41,25 @@ Each CORDEX model has its own land-sea mask (sftlf_<model>.nc, %).  Points
 classified as sea (sftlf ≤ 50 %) near a target are avoided during patch
 selection, mirroring the LSM-aware patching in cerra_extract.py.
 
-COMMAND-LINE USAGE
+COMMAND-LINE USAGE (from the repository root)
 ------------------
   # Process all 7 models × 3 scenarios sequentially:
-  python cordex_extract.py
+  python -m projections.cordex_extract
 
   # Process a single model + scenario:
-  python cordex_extract.py --model ICHEC-EC-EARTH_DMI-HIRHAM5 --scenario historical
+  python -m projections.cordex_extract --model ICHEC-EC-EARTH_DMI-HIRHAM5 --scenario historical
 
   --model and --scenario must be given together or both omitted.
+
+A failed run or a missing input (model directory, land mask, tas files) does
+not stop the others; the batch ends with a summary and a non-zero exit status
+(projections/run_log.py).
 
 OUTPUT
 ------
   {output_dir}/{model}_{scenario}.nc   — NetCDF4, dims: (time, point)
-  {log_dir}/{model}_{scenario}.log     — per-run log file (mirrors stdout)
+  {log_dir}/{model}_{scenario}.log     — per-run log file (mirrors stdout;
+                                         default projections/logs)
 
 CONFIGURATION
 -------------
@@ -61,24 +69,13 @@ All paths are read from downscaling/config.py:
   CORDEX_LAND_MASK_DIR: directory containing sftlf_<model>.nc files
 """
 import argparse
-import datetime
-import os
 import re
-import shutil
-import sys
 from pathlib import Path
-from typing import Dict, Tuple
-
-# Make the downscaling package importable when this script is run directly
-# (i.e. not via `python -m downscaling.cordex_extract`).
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-if _THIS_DIR not in sys.path:
-    sys.path.insert(0, _THIS_DIR)
 
 import netCDF4 as nc4
 import numpy as np
 import pandas as pd
-from config import (
+from downscaling.config import (
     KELVIN_OFFSET,        # 273.15 — offset to convert Kelvin to Celsius
     MIN_FREE_GB,          # abort if output disk has less than this many GB free
     CORDEX_DIR,           # root of the CORDEX archive (server path)
@@ -89,40 +86,12 @@ from config import (
     CORDEX_ALL_MODELS,    # ordered list of all 7 GCM-RCM model names
     CORDEX_LAND_MASK_DIR, # directory of sftlf_<model>.nc land-fraction files
 )
-from cerra_extract import (
+from downscaling.cerra_extract import (
     _precompute_patches,      # build per-target patch + Delaunay triangulation
     _patch_bbox,              # compute minimal bounding sub-region over all patches
     _interpolate_subregion,   # cubic interpolation of one location at all time steps
 )
-
-
-# ---------------------------------------------------------------------------
-# Tee: simultaneously write stdout to both the console and a log file
-# ---------------------------------------------------------------------------
-
-class _Tee:
-    """
-    Redirect writes to multiple file-like objects at once.
-
-    Used to mirror all print() output to a per-run log file without
-    wrapping every print() call in custom logging logic.
-    """
-    def __init__(self, *files):
-        self._files = files
-
-    def write(self, data):
-        for f in self._files:
-            f.write(data)
-            f.flush()
-
-    def flush(self):
-        for f in self._files:
-            f.flush()
-
-
-def _ts() -> str:
-    """Return the current wall-clock time as HH:MM:SS (for log prefixes)."""
-    return datetime.datetime.now().strftime('%H:%M:%S')
+from projections.run_log import DEFAULT_LOG_DIR, MissingInput, check_disk, exit_on_failures, run_batch
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +104,8 @@ def main() -> None:
 
     If --model / --scenario are omitted, all combinations from config are run
     sequentially.  Each run's stdout is mirrored to a log file in log_dir so
-    that long batch runs can be monitored and reviewed after the fact.
+    that long batch runs can be monitored and reviewed after the fact; failed
+    runs are summarised at the end and make the exit status non-zero.
     """
     parser = argparse.ArgumentParser(description='CORDEX EUR-11 → Delos grid extraction')
     parser.add_argument('--model',    choices=CORDEX_ALL_MODELS,
@@ -146,8 +116,8 @@ def main() -> None:
     parser.add_argument('--output-dir',    default=str(CORDEX_OUTPUT_DIR))
     parser.add_argument('--delos-csv',     default='aurehly_PCs_dilos.csv',
                         help='CSV with Delos grid points (lon, lat, VALUE)')
-    parser.add_argument('--log-dir',       default=None,
-                        help='Log directory (default: <script_dir>/logs)')
+    parser.add_argument('--log-dir',       default=str(DEFAULT_LOG_DIR),
+                        help='Log directory (default: projections/logs)')
     parser.add_argument('--land-mask-dir', default=str(CORDEX_LAND_MASK_DIR),
                         help='Directory containing sftlf_*.nc files (default from config)')
     args = parser.parse_args()
@@ -158,7 +128,7 @@ def main() -> None:
 
     cordex_dir = Path(args.cordex_dir)
     output_dir = Path(args.output_dir)
-    log_dir    = Path(args.log_dir) if args.log_dir else Path(_THIS_DIR) / 'logs'
+    log_dir    = Path(args.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -168,20 +138,12 @@ def main() -> None:
     else:
         runs = [(m, s) for m in CORDEX_ALL_MODELS for s in CORDEX_YEAR_RANGES]
 
-    for model, scenario in runs:
-        logfile = log_dir / '{}_{}.log'.format(model, scenario)
-        with open(str(logfile), 'w') as lf:
-            orig_stdout = sys.stdout
-            sys.stdout  = _Tee(orig_stdout, lf)
-            try:
-                print('{} START  {} {}'.format(_ts(), model, scenario))
-                _run_one(model, scenario, cordex_dir, output_dir, args.delos_csv,
-                         Path(args.land_mask_dir))
-                print('{} DONE   {} {}'.format(_ts(), model, scenario))
-            except Exception as exc:
-                print('{} ERROR  {} {}: {}'.format(_ts(), model, scenario, exc))
-            finally:
-                sys.stdout = orig_stdout
+    def job(model, scenario):
+        return lambda: _run_one(model, scenario, cordex_dir, output_dir, args.delos_csv,
+                                Path(args.land_mask_dir))
+
+    jobs = [('{} {}'.format(m, s), '{}_{}.log'.format(m, s), job(m, s)) for m, s in runs]
+    exit_on_failures(run_batch(jobs, log_dir), len(runs))
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +154,8 @@ def _run_one(model, scenario, cordex_dir, output_dir, delos_csv, land_mask_dir=N
     # type: (str, str, Path, Path, str, Path) -> None
     """
     Extract one CORDEX model × scenario to the Delos grid and write output.
+
+    A missing input raises MissingInput (the batch reports it as a failure).
 
     Steps:
       1. Load Delos grid coordinates from the CSV.
@@ -207,11 +171,10 @@ def _run_one(model, scenario, cordex_dir, output_dir, delos_csv, land_mask_dir=N
     year_start, year_end = CORDEX_YEAR_RANGES[scenario]
 
     if not model_dir.exists():
-        print('ERROR: model directory not found: {}'.format(model_dir))
-        return
+        raise MissingInput('model directory not found: {}'.format(model_dir))
 
     # Abort early if the output disk is running low.
-    _check_disk(output_dir)
+    check_disk(output_dir, MIN_FREE_GB)
 
     out_path = output_dir / '{}_{}.nc'.format(model, scenario)
     if out_path.exists():
@@ -263,7 +226,7 @@ def _load_model_lsm(model_name, land_mask_dir=None):
         land_mask_dir = CORDEX_LAND_MASK_DIR
     lsm_path = land_mask_dir / 'sftlf_{}.nc'.format(model_name)
     if not lsm_path.exists():
-        sys.exit('ERROR: land mask not found for model {}: {}'.format(model_name, lsm_path))
+        raise MissingInput('land mask not found for model {}: {}'.format(model_name, lsm_path))
     ds    = nc4.Dataset(str(lsm_path))
     sftlf = np.array(ds.variables['sftlf'][:])
     ds.close()
@@ -297,7 +260,7 @@ def _load_model_grid(model_dir):
     """
     files = sorted(model_dir.glob('tas_*.nc'))
     if not files:
-        sys.exit('ERROR: no tas_*.nc files in {}'.format(model_dir))
+        raise MissingInput('no tas_*.nc files in {}'.format(model_dir))
     ds    = nc4.Dataset(str(files[0]))
     lat2d = np.array(ds.variables['lat'][:])
     lon2d = np.array(ds.variables['lon'][:])
@@ -405,13 +368,14 @@ def _rh_from_huss(q, T_K, p_Pa):
     # type: (np.ndarray, np.ndarray, np.ndarray) -> np.ndarray
     """
     Derive near-surface relative humidity from specific humidity, temperature,
-    and surface pressure using the Magnus/Bolton approximation.
+    and pressure using the Magnus/Bolton approximation.
 
     Parameters
     ----------
     q    : specific humidity (kg/kg)
     T_K  : air temperature (K)
-    p_Pa : surface or sea-level pressure (Pa)
+    p_Pa : pressure (Pa); the caller passes sea-level pressure (psl), a close
+           stand-in for surface pressure at near-sea-level Delos
 
     Returns
     -------
@@ -484,9 +448,8 @@ def _extract_and_write(
 
     tas_file_index = file_index['tas']
     if not tas_file_index:
-        print('  WARNING: no tas files for {} {} in {}-{}'.format(
+        raise MissingInput('no tas files for {} {} in {}-{}'.format(
             model_name, scenario, year_start, year_end))
-        return
 
     # Accumulate time steps and interpolated arrays across all date-range files.
     all_dates    = []
@@ -555,7 +518,7 @@ def _extract_and_write(
                     huss_delos = _interpolate_all_locs(huss_sub, rel_info)
                     # Temperature in Kelvin (add offset back after the Celsius interpolation).
                     tas_delos  = chunks['tmean'][-1] + KELVIN_OFFSET
-                    # Use actual surface pressure if available, otherwise assume ISA sea-level.
+                    # Sea-level pressure (psl) if available, otherwise ISA sea level.
                     psl_delos = 101325.0
                     if psl_path:
                         _, psl_sub, _ = _load_subregion(
@@ -572,8 +535,8 @@ def _extract_and_write(
         print()   # newline after the suffix progress marker
 
     if not all_dates:
-        print('  WARNING: no data produced for {} {}'.format(model_name, scenario))
-        return
+        raise MissingInput('no data in {}-{} for {} {}'.format(
+            year_start, year_end, model_name, scenario))
 
     # Concatenate all date-range chunks into single arrays.
     var_arrays = {v: np.concatenate(chunks[v], axis=0).astype(np.float32)
@@ -652,25 +615,6 @@ def _write_nc(out_path, dates, var_arrays, delos_lat, delos_lon, delos_elev, cal
 
     ds.close()
     print('  written {} timesteps × {} points → {}'.format(n_times, n_points, out_path))
-
-
-# ---------------------------------------------------------------------------
-# Disk check
-# ---------------------------------------------------------------------------
-
-def _check_disk(path):
-    # type: (Path) -> None
-    """
-    Check available disk space at the output directory.
-
-    Aborts with sys.exit() if free space falls below MIN_FREE_GB (config).
-    Called before starting extraction to avoid writing partial files that
-    consume valuable disk space on the server.
-    """
-    free_gb = shutil.disk_usage(str(path)).free / 1e9
-    print('Disk free at {}: {:.1f} GB'.format(path, free_gb))
-    if free_gb < MIN_FREE_GB:
-        sys.exit('ERROR: only {:.1f} GB free — aborting'.format(free_gb))
 
 
 if __name__ == '__main__':

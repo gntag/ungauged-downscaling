@@ -33,6 +33,10 @@ The layout written here is expected by cerra_extract.extract_all():
   Static fields (one-time download):
     <output_dir>/orography/cerra_orography.nc  — model terrain elevation (m)
 
+  Each file is downloaded to <target>.part and renamed when complete, so an
+  interrupted download never leaves a truncated file that a later run would
+  skip as "already exists". Any failed download makes the run exit non-zero.
+
 VARIABLES DOWNLOADED
 --------------------
   Analysis (product_type="analysis"):
@@ -45,7 +49,8 @@ VARIABLES DOWNLOADED
 
   Forecast (product_type="forecast"):
     10m_wind_gust_since_previous_post_processing — wind gust (fg10, m/s)
-    total_precipitation                          — precipitation accumulation (tp, m)
+    total_precipitation                          — precipitation accumulation (tp, kg m-2 = mm;
+                                                   not metres, so never scale by 1000)
 
   Static (one-time, product_type="analysis", single timestep):
     orography — model terrain elevation (orog, m) — time-invariant
@@ -62,6 +67,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import sys
 from pathlib import Path
 
 try:
@@ -152,6 +158,21 @@ def build_forecast_request(variable: str, year: int) -> dict:
     }
 
 
+def retrieve_to(client: cdsapi.Client, request: dict, target_file: Path) -> None:
+    """
+    Download one request to target_file via <target_file>.part, renamed only
+    after the download returns; a stale .part from an interrupted run is
+    deleted first, and a failed download leaves neither file behind.
+    """
+    part = target_file.with_name(target_file.name + ".part")
+    part.unlink(missing_ok=True)
+    try:
+        client.retrieve(DATASET, request, str(part))
+        part.replace(target_file)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def download_analysis_variable_month(
     client: cdsapi.Client,
     year: int,
@@ -176,7 +197,7 @@ def download_analysis_variable_month(
 
     request = build_analysis_request(variable, year, month)
     print(f"[START] year={year} month={month:02d} variable={variable} type=analysis")
-    client.retrieve(DATASET, request, str(target_file))
+    retrieve_to(client, request, target_file)
     print(f"[DONE] {target_file}")
 
 
@@ -203,7 +224,7 @@ def download_forecast_variable_year(
 
     request = build_forecast_request(variable, year)
     print(f"[START] year={year} variable={variable} type=forecast")
-    client.retrieve(DATASET, request, str(target_file))
+    retrieve_to(client, request, target_file)
     print(f"[DONE] {target_file}")
 
 
@@ -249,7 +270,7 @@ def download_orography(
         "data_format":  "netcdf",
     }
     print(f"[START] orography (static, year={year})")
-    client.retrieve(DATASET, request, str(target_file))
+    retrieve_to(client, request, target_file)
     print(f"[DONE] {target_file}")
 
 
@@ -285,15 +306,15 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     client = cdsapi.Client()
+    failures: list[tuple[int | str, str, str]] = []
 
     # Download the static orography once before the year loop.
     print("━━ Downloading CERRA orography (static, one-time)")
     try:
         download_orography(client, output_dir, args.overwrite)
     except Exception as exc:  # noqa: BLE001
+        failures.append(("static", "orography", str(exc)))
         print(f"[ERROR] orography: {exc}")
-
-    failures: list[tuple[int, str, str]] = []
 
     for year in range(args.start_year, args.end_year + 1):
         for i, variable in enumerate(ANALYSIS_VARIABLES, start=1):
@@ -329,15 +350,16 @@ def main() -> None:
                 failures.append((year, variable, str(exc)))
                 print(f"[ERROR] year={year} variable={variable}: {exc}")
 
-    total_tasks = (args.end_year - args.start_year + 1) * (len(ANALYSIS_VARIABLES) * 12 + len(FORECAST_VARIABLES))
+    total_tasks = 1 + (args.end_year - args.start_year + 1) * (
+        len(ANALYSIS_VARIABLES) * 12 + len(FORECAST_VARIABLES))
     print(f"Finished. Tasks attempted: {total_tasks}")
 
     if failures:
         print(f"Failures: {len(failures)}")
         for year, variable, message in failures:
             print(f" - year={year}, variable={variable}, error={message}")
-    else:
-        print("All downloads completed successfully.")
+        sys.exit(1)
+    print("All downloads completed successfully.")
 
 
 if __name__ == "__main__":

@@ -262,6 +262,21 @@ def attach_homogeneity_flags(
     return out
 
 
+def load_pinnable_duplicate_pairs(archive_dir: Path) -> pd.DataFrame:
+    """
+    find_pinnable_duplicate_pairs over the archive's own canonical tables
+    (duplicate_evidence.csv, station_aliases.csv, canonical_stations.csv):
+    the suspected-duplicate pairs the fold manifest pins to one fold, and
+    that a leave-one-out fold must hold out together.
+    """
+    canonical_dir = Path(archive_dir) / "canonical"
+    return find_pinnable_duplicate_pairs(
+        pd.read_csv(canonical_dir / "duplicate_evidence.csv"),
+        pd.read_csv(canonical_dir / "station_aliases.csv"),
+        set(load_canonical_stations(canonical_dir)["canonical_station_id"]),
+    )
+
+
 def find_pinnable_duplicate_pairs(
     duplicate_evidence: pd.DataFrame,
     station_aliases: pd.DataFrame,
@@ -276,10 +291,9 @@ def find_pinnable_duplicate_pairs(
       - it was rejected for merging (accepted == False),
       - both sides resolve to a still-separate canonical station, and
       - the rejection reason is not the project's absolute zero-overlap
-        "never merge" rule (AGENTS.md (Part B) section 1.3: two
-        records sharing no observation day are permanently unmergeable,
-        which the project treats as sufficiently resolved to not need
-        fold-level pinning).
+        "never merge" rule (AGENTS.md §16, Step 1: two records sharing no
+        observation day are permanently unmergeable, which the project
+        treats as sufficiently resolved to not need fold-level pinning).
 
     Returns
     -------

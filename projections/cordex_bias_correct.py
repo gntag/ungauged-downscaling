@@ -8,13 +8,14 @@ downscaled outputs.
 WHAT THIS SCRIPT DOES
 ---------------------
 1. Reads CORDEX NetCDF files already interpolated to the Delos grid by
-   cordex_extract.py (one file per model × scenario).
+   projections/cordex_extract.py (one file per model × scenario).
 2. Loads the statistical downscaling "truth" dataset from
    delos_downscaled_daily.zarr (produced by post_processing_cerra_downscaling.py).
 3. Fits per-DOY quantile transfer functions (EQM) using the historical period
    1985–2005, mapping the CORDEX distribution onto the truth distribution.
 4. Applies those transfer functions to historical + rcp45 + rcp85 scenarios.
-5. Writes bias-corrected NetCDF files: {model}_bc_{scenario}.nc
+5. Writes bias-corrected NetCDF files: {model}_bc_{scenario}.nc, each variable
+   stamped with bc_reference (the reference Zarr and its modification time).
 
 EMPIRICAL QUANTILE MAPPING (EQM)
 ---------------------------------
@@ -35,7 +36,7 @@ observations:
   Precipitation uses a two-step approach (Déqué 2007):
     1. Compute the wet-day fraction in both obs and model.
     2. Map only wet-day amounts using EQM (dry days are set to 0).
-    The wet-day threshold is 0.1 mm/day (WMO standard).
+    The wet-day threshold is config.PRECIP_OCCURRENCE_MM (0.1 mm/day, WMO).
 
 CALENDAR HANDLING
 -----------------
@@ -46,43 +47,41 @@ and range from 1 to 360.  The truth DOY window always uses the Gregorian
 (365-day) calendar; the map_360_to_365() helper converts HadGEM2 DOYs to
 their nearest Gregorian equivalent for the truth lookup.
 
-USAGE
+USAGE (from the repository root)
 -----
   # Process all 7 models sequentially:
-  python cordex_bias_correct.py
+  python -m projections.cordex_bias_correct
 
   # Process a single model:
-  python cordex_bias_correct.py --model ICHEC-EC-EARTH_DMI-HIRHAM5
+  python -m projections.cordex_bias_correct --model ICHEC-EC-EARTH_DMI-HIRHAM5
 
   # Validate inputs without writing output:
-  python cordex_bias_correct.py --model MOHC-HadGEM2-ES_SMHI-RCA4 --dry-run
+  python -m projections.cordex_bias_correct --model MOHC-HadGEM2-ES_SMHI-RCA4 --dry-run
+
+  # Re-correct only precipitation in output files written by an earlier full run:
+  python -m projections.cordex_bias_correct --var precip
+
+A failed or skipped model (missing input) does not stop the others; the run
+ends with a summary and a non-zero exit status (projections/run_log.py).
 
 INPUT / OUTPUT
 --------------
-  Input:   {input_dir}/{model}_{scenario}.nc      (from cordex_extract.py)
-  Truth:   delos_downscaled_daily.zarr             (from post_processing...)
-  Output:  {output_dir}/{model}_bc_{scenario}.nc
+  Input:   {input_dir}/{model}_{scenario}.nc      (from projections.cordex_extract)
+  Truth:   delos_downscaled_daily.zarr             (from post_processing_cerra_downscaling.py)
+  Output:  {output_dir}/{model}_bc_{scenario}.nc   (default config.CORDEX_BC_DIR)
+  Logs:    {log_dir}/{model}_bc.log                (default projections/logs)
 
 CONFIGURATION
 -------------
-  CORDEX_ALL_MODELS, CORDEX_HADGEM2_MODELS, CORDEX_OUTPUT_DIR: config.py
-  POSTPROCESS_DAILY_ZARR: config.py
+  CORDEX_ALL_MODELS, CORDEX_HADGEM2_MODELS, CORDEX_OUTPUT_DIR, CORDEX_BC_DIR,
+  POSTPROCESS_DAILY_ZARR, PRECIP_OCCURRENCE_MM, MIN_FREE_GB: config.py
 
 Reference: Gudmundsson et al. (2012), HESS 16(9).
 """
 import argparse
 import datetime
-import shutil
-import sys
 from pathlib import Path
 from typing import Dict, Optional, Tuple
-
-# Make the downscaling package importable when run as a top-level script.
-_HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
-if str(_HERE / "downscaling") not in sys.path:
-    sys.path.insert(0, str(_HERE / "downscaling"))
 
 import netCDF4 as nc4
 import numpy as np
@@ -97,18 +96,23 @@ from downscaling.bias_correct import (
 )
 from downscaling.config import (
     CORDEX_ALL_MODELS,       # ordered list of all 7 GCM-RCM model names
+    CORDEX_BC_DIR,           # where the bias-corrected files go
     CORDEX_HADGEM2_MODELS,   # subset of models using 360-day calendars
     CORDEX_OUTPUT_DIR,       # directory where cordex_extract.py wrote its outputs
     MIN_FREE_GB,             # abort if output disk has less than this many GB free
     POSTPROCESS_DAILY_ZARR,  # path to the statistical downscaling truth dataset
+    PRECIP_OCCURRENCE_MM,    # wet-day threshold shared across the pipeline
+)
+from projections.run_log import (
+    DEFAULT_LOG_DIR, MissingInput, check_disk, exit_on_failures, log as _log, run_batch,
 )
 
 # ---------------------------------------------------------------------------
 # EQM hyperparameters
 # ---------------------------------------------------------------------------
 
-# Calibration period for EQM fitting (historical overlap between obs and model).
-# 1985–2005 gives 21 years × 365 days = 7 665 training samples per DOY window.
+# Calibration period for EQM fitting (historical overlap between obs and model):
+# 21 years, 7 665 days in all; each ±15-day DOY window holds ~650 of them.
 _HIST_YEARS = (1985, 2005)
 
 _FUTURE_SCENARIOS     = ("rcp45", "rcp85")
@@ -124,9 +128,9 @@ _N_QUANTILES = 250
 # enough for a stable 250-quantile fit while remaining seasonally local.
 _DOY_WINDOW = 15
 
-# WMO standard wet-day threshold (mm/day).  Days with precip ≤ 0.1 mm are
-# treated as dry; EQM is fitted and applied only on wet-day sub-samples.
-_WET_THRESHOLD = 0.1
+# Wet-day threshold (mm/day), the one used across the pipeline.  Days at or
+# below it are dry; EQM is fitted and applied only on wet-day sub-samples.
+_WET_THRESHOLD = PRECIP_OCCURRENCE_MM
 
 # ---------------------------------------------------------------------------
 # Variable mapping: CORDEX NC variable → truth Zarr variable + precip flag
@@ -143,6 +147,9 @@ _VAR_MAP: Dict[str, Tuple[str, bool]] = {
     "wind":   ("wind_ms",   False),
 }
 
+# Corrected independently, then ordered tmin ≤ tmean ≤ tmax.
+_TEMPERATURES = ("tmin", "tmean", "tmax")
+
 # CF-standard units for each output variable.
 _UNITS = {
     "tmean":  "degC",
@@ -155,40 +162,14 @@ _UNITS = {
 
 
 # ---------------------------------------------------------------------------
-# Logging helpers
-# ---------------------------------------------------------------------------
-
-class _Tee:
-    """Mirror all writes to multiple file-like objects (console + log file)."""
-    def __init__(self, *files):
-        self._files = files
-
-    def write(self, data):
-        for f in self._files:
-            f.write(data)
-            f.flush()
-
-    def flush(self):
-        for f in self._files:
-            f.flush()
-
-
-def _ts() -> str:
-    return datetime.datetime.now().strftime("%H:%M:%S")
-
-
-def _log(msg: str) -> None:
-    print(f"{_ts()} {msg}", flush=True)
-
-
-# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 def main() -> None:
     """
-    Parse arguments, iterate over selected models, and dispatch to _run_model().
-    Per-model log files mirror stdout for post-run review.
+    Parse arguments and run _run_model() for each selected model. Per-model
+    log files mirror stdout; failed models are summarised and make the run
+    exit non-zero (projections/run_log.py).
     """
     parser = argparse.ArgumentParser(
         description="EQM bias correction for CORDEX EUR-11 outputs"
@@ -206,17 +187,19 @@ def main() -> None:
         help="Path to delos_downscaled_daily.zarr (truth dataset)",
     )
     parser.add_argument(
-        "--output-dir", default=None,
-        help="Output directory (default: {input-dir}/bias_corrected/)",
+        "--output-dir", default=str(CORDEX_BC_DIR),
+        help="Output directory (default: config.CORDEX_BC_DIR)",
     )
     parser.add_argument(
-        "--log-dir", default=None,
-        help="Log directory (default: {input-dir}/logs/)",
+        "--log-dir", default=str(DEFAULT_LOG_DIR),
+        help="Log directory (default: projections/logs)",
     )
     parser.add_argument(
         "--var", nargs="+", choices=list(_VAR_MAP.keys()), default=None,
         metavar="VAR",
-        help="Variables to bias-correct (default: all). Others are copied unchanged.",
+        help="Re-correct only these variables inside existing {model}_bc_{scenario}.nc "
+             "files, leaving the others as they are (default: all). Each output file "
+             "must already exist: run without --var first.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -226,14 +209,14 @@ def main() -> None:
 
     input_dir  = Path(args.input_dir)
     obs_zarr   = Path(args.obs_zarr)
-    output_dir = Path(args.output_dir) if args.output_dir else input_dir / "bias_corrected"
-    log_dir    = Path(args.log_dir)    if args.log_dir    else input_dir / "logs"
+    output_dir = Path(args.output_dir)
+    log_dir    = Path(args.log_dir)
     models     = [args.model] if args.model else list(CORDEX_ALL_MODELS)
 
     if not args.dry_run:
         output_dir.mkdir(parents=True, exist_ok=True)
         log_dir.mkdir(parents=True, exist_ok=True)
-        _check_disk(output_dir)
+        check_disk(output_dir, MIN_FREE_GB)
 
     _log("Input dir  : {}".format(input_dir))
     _log("Obs zarr   : {}".format(obs_zarr))
@@ -242,31 +225,14 @@ def main() -> None:
     _log("Vars       : {}".format(args.var or "all"))
     _log("Dry run    : {}".format(args.dry_run))
 
-    for model in models:
-        if args.dry_run:
-            try:
-                _log("CHECK  {}".format(model))
-                _run_model(model=model, input_dir=input_dir, obs_zarr=obs_zarr,
-                           output_dir=output_dir, vars=args.var, dry_run=True)
-            except Exception as exc:
-                _log("ERROR  {}: {}".format(model, exc))
-            continue
+    def job(model):
+        return lambda: _run_model(model=model, input_dir=input_dir, obs_zarr=obs_zarr,
+                                  output_dir=output_dir, vars=args.var,
+                                  dry_run=args.dry_run)
 
-        logfile = log_dir / "{}_bc.log".format(model)
-        with open(str(logfile), "w") as lf:
-            orig = sys.stdout
-            sys.stdout = _Tee(orig, lf)
-            try:
-                _log("START  {}".format(model))
-                _run_model(model=model, input_dir=input_dir, obs_zarr=obs_zarr,
-                           output_dir=output_dir, vars=args.var, dry_run=args.dry_run)
-                _log(f"DONE   {model}")
-            except Exception as exc:
-                _log(f"ERROR  {model}: {exc}")
-                import traceback
-                traceback.print_exc()
-            finally:
-                sys.stdout = orig
+    jobs = [(model, f"{model}_bc.log", job(model)) for model in models]
+    failures = run_batch(jobs, None if args.dry_run else log_dir)
+    exit_on_failures(failures, len(models))
 
 
 # ---------------------------------------------------------------------------
@@ -296,9 +262,15 @@ def _run_model(
     Parameters
     ----------
     model     : Model name string (one of CORDEX_ALL_MODELS).
-    vars      : If not None, bias-correct only these variables; others get
-                copied from the input file unchanged.
+    vars      : If not None, re-correct only these variables inside the
+                existing output files, which must all exist (MissingInput
+                otherwise); a named variable absent from the inputs or the
+                reference raises ValueError. The other variables are left
+                untouched, except that a stored tmin/tmax may be clipped to
+                keep tmin <= tmean <= tmax against a re-corrected member.
     dry_run   : If True, validate inputs only and return without writing.
+
+    A missing input raises MissingInput, which the batch reports as a failure.
     """
     is_hadgem = model in CORDEX_HADGEM2_MODELS
     # 360-day models have DOYs 1..360; all others use 1..365.
@@ -310,8 +282,16 @@ def _run_model(
 
     for path in [hist_path, *future_paths.values()]:
         if not path.exists():
-            _log(f"  MISSING {path} — skipping model")
-            return
+            raise MissingInput(f"MISSING {path} — skipping model")
+
+    if vars is not None:
+        for sc in _ALL_OUTPUT_SCENARIOS:
+            out_path = output_dir / f"{model}_bc_{sc}.nc"
+            if not out_path.exists():
+                raise MissingInput(
+                    f"--var updates existing output files, but {out_path} does not "
+                    f"exist: run without --var first"
+                )
 
     if dry_run:
         _log(f"  [dry-run] inputs OK for {model}")
@@ -322,6 +302,7 @@ def _run_model(
     # which we treat as ground truth for correcting the coarser CORDEX RCM.
     _log("  Loading truth zarr …")
     obs_data, obs_doys = _load_obs_zarr(obs_zarr, _HIST_YEARS)
+    reference = _reference_stamp(obs_zarr)
     n_pts = obs_data[next(iter(obs_data))].shape[1]
     _log(f"  Obs: {obs_data[next(iter(obs_data))].shape[0]} days × {n_pts} points")
 
@@ -354,6 +335,11 @@ def _run_model(
         and _VAR_MAP[v][0] in obs_data
         and (vars is None or v in vars)
     ]
+    if vars is not None and set(vars) - set(available_vars):
+        raise ValueError(
+            f"--var {sorted(set(vars) - set(available_vars))}: not in both "
+            f"{hist_path.name} and the reference {obs_zarr}"
+        )
 
     # Pre-allocate output arrays filled with NaN; EQM will overwrite them
     # DOY by DOY.  Uncorrected DOYs (empty windows) remain NaN.
@@ -423,14 +409,34 @@ def _run_model(
             c["rh"] = np.clip(c["rh"], 0.0, 100.0)               # RH ∈ [0, 100]
         if "wind" in c:
             c["wind"] = np.clip(c["wind"], 0.0, None)            # no negative wind
-        if all(v in c for v in ("tmin", "tmean", "tmax")):
-            # Restore tmin ≤ tmean ≤ tmax ordering violated by independent correction.
-            c["tmin"] = np.minimum(c["tmin"], c["tmean"])
-            c["tmax"] = np.maximum(c["tmax"], c["tmean"])
+    # Restore tmin ≤ tmean ≤ tmax ordering violated by independent correction.
+    # A --var re-run of part of the triple is ordered against the members
+    # already stored in the output file; a stored member the ordering moves is
+    # rewritten with its values only (its bc_reference stays).
+    stored_moved: Dict[str, Dict[str, np.ndarray]] = {}
+    for sc in _ALL_OUTPUT_SCENARIOS:
+        out_path = output_dir / "{}_bc_{}.nc".format(model, sc)
+        c = corrected[sc]
+        missing = [v for v in _TEMPERATURES if v not in c]
+        if len(missing) == len(_TEMPERATURES):
+            continue
+        stored = _read_stored(out_path, missing)
+        if len(stored) < len(missing):
+            continue          # a member exists nowhere: nothing to order against
+        triple = {**stored, **c}
+        triple["tmin"] = np.minimum(triple["tmin"], triple["tmean"])
+        triple["tmax"] = np.maximum(triple["tmax"], triple["tmean"])
+        for v in _TEMPERATURES:
+            if v in c:
+                c[v] = triple[v]
+        stored_moved[sc] = {v: triple[v] for v in stored
+                            if not np.array_equal(triple[v], stored[v], equal_nan=True)}
 
     # --- Write output NetCDF files -------------------------------------------
     for sc in _ALL_OUTPUT_SCENARIOS:
         out_path = output_dir / "{}_bc_{}.nc".format(model, sc)
+        if stored_moved.get(sc):
+            _overwrite_values(out_path, stored_moved[sc])
         _write_corrected_nc(
             out_path=out_path,
             corrected=corrected[sc],
@@ -439,6 +445,7 @@ def _run_model(
             lon=hist_lon,
             elev=hist_elev,
             calendar=hist_cal,
+            reference=reference,
         )
 
 
@@ -551,9 +558,46 @@ def _load_cordex_nc(
     return data, doys, dates, lat, lon, elev, calendar
 
 
+def _reference_stamp(zarr_path: Path) -> str:
+    """
+    "<path> (modified <UTC time>)" for the reference Zarr, written into every
+    corrected variable as bc_reference so a file whose variables were fitted
+    against different references (--var re-runs) says so. The time is the
+    newest mtime of any file in the store, so a chunk rewritten in place counts.
+    """
+    path = Path(zarr_path)
+    files = [p for p in path.rglob("*") if p.is_file()] if path.is_dir() else [path]
+    mtime = max(p.stat().st_mtime for p in files) if files else path.stat().st_mtime
+    when = datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc)
+    return f"{path} (modified {when:%Y-%m-%dT%H:%M:%SZ})"
+
+
+def _read_stored(out_path: Path, names: list) -> Dict[str, np.ndarray]:
+    """The named variables already in an output file (those present), as float32."""
+    if not out_path.exists():
+        return {}
+    ds = nc4.Dataset(str(out_path))
+    try:
+        return {v: np.ma.filled(ds.variables[v][:].astype(np.float32), np.nan)
+                for v in names if v in ds.variables}
+    finally:
+        ds.close()
+
+
 # ---------------------------------------------------------------------------
 # Output writing
 # ---------------------------------------------------------------------------
+
+def _overwrite_values(out_path: Path, arrays: Dict[str, np.ndarray]) -> None:
+    """Replace the values of existing variables, keeping their attributes."""
+    ds = nc4.Dataset(str(out_path), "r+")
+    try:
+        for var, arr in arrays.items():
+            ds.variables[var][:] = arr
+    finally:
+        ds.close()
+    _log(f"  Re-ordered stored {list(arrays)} against the re-corrected temperatures → {out_path}")
+
 
 def _write_corrected_nc(
     out_path: Path,
@@ -563,13 +607,15 @@ def _write_corrected_nc(
     lon: np.ndarray,
     elev: np.ndarray,
     calendar: str,
+    reference: str,
 ) -> None:
     """
     Write bias-corrected arrays to a NetCDF4 file.
 
-    If the output file already exists (e.g. from a partial previous run or
-    a per-variable retry), the function opens it in "r+" mode and updates
-    only the variables in 'corrected', preserving all other content.
+    If the output file already exists (e.g. from a previous run or a --var
+    re-run), the function opens it in "r+" mode and updates only the
+    variables in 'corrected', preserving all other content. Every written
+    variable records the reference it was fitted against (bc_reference).
 
     For new files, full metadata is written including bias-correction
     provenance attributes (method, reference, calibration period).
@@ -590,6 +636,7 @@ def _write_corrected_nc(
                 v = ds.variables[var]
             v.units          = _UNITS.get(var, "")
             v.bias_corrected = "1"
+            v.bc_reference   = reference
             v[:]             = arr
         ds.close()
         _log(f"  Updated {list(corrected.keys())} → {out_path}")
@@ -630,27 +677,11 @@ def _write_corrected_nc(
             )
             v.units          = _UNITS.get(var, "")
             v.bias_corrected = "1"
+            v.bc_reference   = reference
             v[:]             = arr
 
         ds.close()
         _log(f"  Written {n_times} days × {n_pts} pts → {out_path}")
-
-
-# ---------------------------------------------------------------------------
-# Utilities
-# ---------------------------------------------------------------------------
-
-def _check_disk(path: Path) -> None:
-    """
-    Abort with sys.exit() if free disk space at 'path' falls below MIN_FREE_GB.
-
-    Called before starting the main extraction loop to avoid writing partial
-    files that consume space on the server and require manual cleanup.
-    """
-    free_gb = shutil.disk_usage(str(path)).free / 1e9
-    _log(f"Disk free at {path}: {free_gb:.1f} GB")
-    if free_gb < MIN_FREE_GB:
-        sys.exit(f"ERROR: only {free_gb:.1f} GB free — aborting")
 
 
 if __name__ == "__main__":

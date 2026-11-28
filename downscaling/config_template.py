@@ -10,20 +10,21 @@ HOW TO USE
        cp config_template.py config.py          # Linux / macOS
        copy config_template.py config.py        # Windows
 
-2. Fill in every value marked "EDIT" below.  Only three paths are
-   machine-specific; everything else is auto-derived from the project root or
-   is a safe default you can leave untouched.
+2. Fill in every value marked "EDIT" below; everything else is derived from
+   the project root or is a safe default.
 
-3. config.py is excluded from version control (.gitignore).
-   This template file (config_template.py) IS version-controlled and contains
-   no personal paths or credentials.
+3. config.py is machine-specific: never commit it.  This template is
+   version-controlled and contains no personal paths or credentials.
 
-MACHINE-SPECIFIC paths
-----------------------
-  ROOT               — auto-derived from this file's location (no edit needed)
-  S2COAST_DIR        — path to the S2Coast 2023 shapefile on your machine
-  CORDEX_DIR         — (server only) path to the raw CORDEX EUR-11 archive
-  CORDEX_OUTPUT_DIR  — (server only) where cordex_extract.py writes .nc files
+MACHINE-SPECIFIC paths (marked EDIT)
+------------------------------------
+  S2COAST_DIR          — the S2Coast 2023 shapefile
+  STATION_ARCHIVE_DIR  — the built station archive (station-archive package)
+  CACHE_DIR            — shared CERRA / geography caches (several GB)
+  VALIDATION_DIR       — legacy LOOCV outputs
+  CORDEX_DIR, CORDEX_OUTPUT_DIR, CORDEX_BC_DIR — server-side projection paths
+  CERRA_DIR (not marked) defaults to ROOT/cerra_data; point it at a data drive
+  if you download the ~750 GB of CERRA elsewhere.
 """
 
 from pathlib import Path
@@ -96,7 +97,7 @@ DELOS_DEM_TIF = ROOT / "raster" / "delos_mapzen_s2coast.tif"
 # ---------------------------------------------------------------------------
 # The single source of station observations for every model. Read it
 # through archive_ingest.load_station_observations(). See
-# AGENTS.md (Part B) "Step 1 outcome" for what it contains.
+# AGENTS.md §16 ("Step 1") and the station-archive AGENTS.md for what it contains.
 # Expected layout:
 #   <STATION_ARCHIVE_DIR>/canonical/canonical_stations.csv, duplicate_evidence.csv,
 #       station_aliases.csv
@@ -120,8 +121,8 @@ FOLD_MANIFEST_PATH = STATION_ARCHIVE_DIR / "derived" / "fold_manifest.parquet"
 # Number of grouped spatial-fold CV folds (KMeans on station coordinates).
 # Used as the single OOF protocol for every Step 2 model, including
 # LightGBM -- replaces true per-station LOOCV for compute-cost reasons
-# (see Step 2 Design Decision Record). Each fold is a real geographic
-# cluster, so it doubles as the plan's "leave-region-out" harder test.
+# (AGENTS.md §11.1). Each fold is a real geographic cluster, so it doubles
+# as the leave-region-out test.
 #
 # 15 is measured, not chosen: see downscaling/fold_sizing.py, which derives it
 # and can re-derive it. Blocked CV only means anything if a held-out station is
@@ -153,6 +154,10 @@ STATION_BBOX = dict(lat_min=33.0, lat_max=43.0, lon_min=11.0, lon_max=32.0)
 OUT_DIR   = ROOT / "downscaling" / "output"
 MODEL_DIR = ROOT / "downscaling" / "models"
 
+# Outputs of the legacy LOOCV script (run_loocv_validation.py): per-station
+# parquet files derived from licensed station data, so keep them off the repository.
+VALIDATION_DIR = ROOT / "validation"   # <-- EDIT: put on a drive with space
+
 # CERRA extractions and geographic features, keyed by location id. These are the
 # slow steps (hours for ~1,200 stations), so every script shares one cache and
 # extracts only the ids it is missing (downscaling/cache.py). The station set is
@@ -173,12 +178,8 @@ DAMAGE_INDICES_ZARR = OUT_DIR / "delos_damage_indices.zarr"
 # not applied as a formula multiplier, recorded for provenance only).
 DAMAGE_MARBLE = "naxian"
 
-# ---------------------------------------------------------------------------
-# CORDEX-projection damage indices (damage_postprocessing_cordex.py)
-# ---------------------------------------------------------------------------
-# Point this at the directory of {model}_bc_{scenario}.nc files produced by
-# cordex_bias_correct.py (matches plt_config.py's INPUT_DIR convention).
-DAMAGE_CORDEX_INPUT_DIR  = ROOT / "downscaling" / "ba_downscaled"   # <-- EDIT IF NEEDED
+# CORDEX-projection damage indices (impacts/damage_postprocessing_cordex.py),
+# computed from the files in CORDEX_BC_DIR (CORDEX section below).
 DAMAGE_CORDEX_OUTPUT_DIR = OUT_DIR / "damage_indices_cordex"
 
 # Which post-processing steps to execute: "daily", "plots", or "both"
@@ -253,10 +254,6 @@ YEAR_END   = 2005
 # ---------------------------------------------------------------------------
 # Model hyper-parameters (LightGBM)
 # ---------------------------------------------------------------------------
-# Patch size: each station or Delos point borrows a PATCH_SIZE × PATCH_SIZE
-# sub-grid of CERRA cells for spatial interpolation via CloughTocher.
-PATCH_SIZE = 4
-
 # Quantiles predicted by LightGBM for each continuous variable.
 # p10 / p50 / p90 span a calibrated uncertainty range around the median.
 QUANTILES = [0.1, 0.5, 0.9]
@@ -303,11 +300,13 @@ VARIABLE_CERRA_FEATURES = {
 #                 fetch_N_km … fetch_NW_km — log(1 + directional ocean fetch km)
 #                                            captures sea-breeze / Meltemi exposure
 #
-#   CERRA slope : cerra_northness       — cos(terrain aspect) at CERRA scale
-#                 cerra_eastness        — sin(terrain aspect) at CERRA scale
+#   Aspect is the direction a slope faces (downslope): northness = cos(aspect),
+#   eastness = sin(aspect); +1 = north- / east-facing, 0 on flat ground
+#   (geo_features.aspect_components, shared by both scales).
+#   CERRA slope : cerra_northness, cerra_eastness — from the CERRA orography of
+#                 the same cells the CERRA predictors come from
 #
-#   Fine terrain: dem_northness         — cos(aspect) from high-res DEM
-#                 dem_eastness          — sin(aspect) from high-res DEM
+#   Fine terrain: dem_northness, dem_eastness     — from the high-res Delos DEM
 #                 dem_slope_deg         — slope angle from high-res DEM
 #                 tpi_500m              — TPI at 500 m radius (cold-air pooling)
 #                 tpi_2000m             — TPI at 2 km radius (ridge vs. valley)
@@ -380,12 +379,15 @@ EXTREME_SAMPLE_WEIGHT: float = 6.0
 # estimate blends an interpolation-QM correction of CERRA (which has day-matched
 # timing) with the model's occ×mean (which carries sub-grid spatial structure).
 # Used by predict.py (production Delos) and run_loocv_validation.py (validation).
-# See the Precipitation subsection under "Scientific Methods" in README.md.
+# See AGENTS.md §7.
+# A day is wet when its precipitation exceeds this threshold (mm; WMO 0.1 mm).
+# One value for the occurrence model, the EQM wet-day correction, the wet-day
+# guardrail and the freeze-thaw moisture gate.
+PRECIP_OCCURRENCE_MM   = 0.1
 PRECIP_EQM_ENABLE      = True   # produce precip_best_eqm as the corrected estimate
 PRECIP_EQM_WINDOW_DAYS = 45     # half-width of the circular DOY window for donors
-PRECIP_EQM_STEP_DAYS   = 30     # spacing between DOY transfer centres (30 -> 12 windows)
+PRECIP_EQM_STEP_DAYS   = 30     # spacing between DOY transfer centres (30 -> 13 centres)
 PRECIP_EQM_MIN_WET     = 30     # min wet donor days in a window before all-season fallback
-PRECIP_EQM_WET_MM      = 1.0    # donor wet-day threshold (mm) for the intensity pool
 
 # Final precip = PRECIP_EQM_BLEND · QM_seasonal(CERRA→obs) + (1−blend) · (occ×mean).
 # Interpolation QM of CERRA preserves CERRA's day-matched timing (positive monthly
@@ -427,9 +429,10 @@ MONTHLY_LAPSE_RATES: dict[int, float] = {
 # ---------------------------------------------------------------------------
 # Zones partition the Delos micro-climate space using a Gaussian soft-membership
 # function over three normalised dimensions:
-#   - coast_norm     : 1 − coast_dist_km / coast_dist_max_km  (1 = shoreline)
+#   - coast_norm     : 1 − log1p(coast_dist_km) / ZONE_COAST_MAX_KM  (1 = shoreline)
 #   - elev_norm      : elevation_m / elev_max_m              (1 = highest point)
-#   - northness      : dem_northness or cerra_northness       (−1 to +1)
+#   - northness      : dem_northness (Delos) or cerra_northness (stations);
+#                      same convention, +1 = north-facing
 #
 # Each zone is defined by (center, sigma) in this 3-D space.
 # Membership: w_k = exp(−0.5 × sum[(feature − center_k)² / sigma_k²])
@@ -502,6 +505,12 @@ KELVIN_OFFSET = 273.15
 CORDEX_DIR        = Path("/path/to/CORDEX/archive")           # <-- EDIT FOR SERVER
 CORDEX_OUTPUT_DIR = Path("/path/to/cordex_downscaled/output") # <-- EDIT FOR SERVER
 MIN_FREE_GB       = 5.0
+
+# Bias-corrected {model}_bc_{scenario}.nc files: written by
+# projections/cordex_bias_correct.py; read by projections/ba_postprocessing.py
+# (which writes its ba_<var>.csv tables next to them), projections/plot_ba_data.py
+# and impacts/damage_postprocessing_cordex.py.
+CORDEX_BC_DIR = CORDEX_OUTPUT_DIR / "bias_corrected"   # <-- EDIT on a machine holding a copy
 
 # Year ranges for each CORDEX scenario.
 # "historical" calibrates the bias-correction transfer functions.

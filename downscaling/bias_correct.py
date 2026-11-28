@@ -38,6 +38,7 @@ REFERENCES
   Themessl et al. (2011). Int. J. Climatology 31(10) — per-DOY window approach.
   Wood et al. (2004). Climatic Change 62 — QM applied to climate projections.
 """
+import warnings
 from typing import Tuple
 
 import numpy as np
@@ -116,6 +117,55 @@ def map_360_to_365(doy360: np.ndarray) -> np.ndarray:
     frac = (np.asarray(doy360, dtype=float) - 0.5) / 360.0
     d365 = np.round(frac * 365.0 + 0.5).astype(int)
     return np.clip(d365, 1, 365)
+
+
+# A year counts as complete when it holds at least this fraction of its
+# calendar's year: 340 of 360 days, 345 of 365. That rejects the truncated
+# HadGEM2 rcp45 2099 (330 of 360 days) and a Gregorian year missing weeks.
+COMPLETE_YEAR_FRACTION = 340 / 360
+
+
+def min_days_complete_year(calendar: str) -> int:
+    """Fewest daily steps of a complete year in a CF calendar."""
+    year_length = {"360_day": 360, "all_leap": 366, "366_day": 366}.get(calendar, 365)
+    return int(np.ceil(COMPLETE_YEAR_FRACTION * year_length))
+
+
+def complete_years(
+    years: np.ndarray,
+    calendar: str,
+    first: int | None = None,
+    last: int | None = None,
+) -> np.ndarray:
+    """
+    Sorted years that have at least min_days_complete_year(calendar) entries
+    in ``years`` (the year of each daily time step), optionally limited to
+    [first, last].
+
+    Annual statistics over a partial year (a sum over 330 days, a count of
+    events) would be biased low, so callers aggregate only these years.
+    """
+    unique, counts = np.unique(np.asarray(years), return_counts=True)
+    keep = counts >= min_days_complete_year(calendar)
+    if first is not None:
+        keep &= unique >= first
+    if last is not None:
+        keep &= unique <= last
+    return unique[keep]
+
+
+def warn_mixed_bc_references(path, references: dict) -> None:
+    """
+    Warn when the variables of one bias-corrected file were fitted against
+    different references (bc_reference attributes differ, as after a
+    cordex_bias_correct --var re-run on a newer reference). references maps
+    variable name -> its bc_reference (None when absent, which is ignored).
+    """
+    stamps = {name: ref for name, ref in references.items() if ref is not None}
+    if len(set(stamps.values())) > 1:
+        detail = "; ".join(f"{name}: {ref}" for name, ref in sorted(stamps.items()))
+        warnings.warn(f"{path}: variables carry different bc_reference values ({detail})",
+                      UserWarning, stacklevel=2)
 
 
 # ---------------------------------------------------------------------------
@@ -295,8 +345,11 @@ def fit_eqm_grid(
         mdl_qs = np.nanquantile(mdl_window, q_probs, axis=0)
         return mdl_qs, obs_qs, obs_mean, mdl_mean, wet_thr
 
-    # Precipitation: compute per-point wet-day threshold (must loop)
-    f_wet = np.nanmean(obs_window > wet_threshold, axis=0)
+    # Precipitation: compute per-point wet-day threshold (must loop). The wet
+    # fraction counts finite days only: a missing day is not a dry day.
+    n_finite = np.isfinite(obs_window).sum(axis=0)
+    f_wet = np.divide((obs_window > wet_threshold).sum(axis=0), n_finite,
+                      out=np.zeros(n_pts), where=n_finite > 0)
     for p in range(n_pts):
         col = mdl_window[:, p]
         col = col[np.isfinite(col)]

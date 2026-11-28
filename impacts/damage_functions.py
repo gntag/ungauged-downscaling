@@ -17,8 +17,8 @@ INDICES (kept separate; v1 has no blended score)
   salt_crystallization_cycles cycles/year where RH crosses the halite
                               deliquescence point (75.5%) downward
 
-SCOPE (v1, per Design Decision Record)
-----------------------------------------
+SCOPE (v1; AGENTS.md §14)
+-------------------------
   - Carbonate recession uses the Lipfert (1989) karst/clean-rain term only
     (Lv = 18.8 um recession per metre of precipitation). No SO2/rain-pH
     pollution term, no temperature/CO2 correction — neither has a sourced
@@ -28,9 +28,15 @@ SCOPE (v1, per Design Decision Record)
     comparison (an open question). They are NOT applied
     as a multiplier in the recession formula: no literature scaling from
     porosity/grain size to a recession-rate multiplier was found.
-  - Freeze-thaw is gated on same-day precip_mm > 0 ("available moisture").
+  - Freeze-thaw is gated on same-day precipitation above the wet-day
+    threshold ("available moisture"). The threshold is a parameter because
+    "> 0" would treat the reference blend's drizzle as moisture: that field is
+    never exactly 0 mm, while bias-corrected CORDEX dry days are, so "> 0"
+    applied two different gates to the two branches.
   - Salt-crystallization counts downward RH crossings only (the
     crystallization event itself, not the subsequent dissolution).
+  - A point-year with any missing (NaN) input day is NaN for every index:
+    a count that skipped the missing days would be silently low.
 """
 from __future__ import annotations
 
@@ -80,6 +86,31 @@ MARBLE_CONSTANTS: dict[str, dict] = {
 DEFAULT_MARBLE: str = "naxian"
 
 
+def marble_constants(marble: str) -> dict:
+    """MARBLE_CONSTANTS[marble], or a KeyError naming the valid marbles."""
+    try:
+        return MARBLE_CONSTANTS[marble]
+    except KeyError:
+        raise KeyError(
+            f"Unknown marble {marble!r}; valid names: {sorted(MARBLE_CONSTANTS)}"
+        ) from None
+
+
+# Output variables written by both damage writers: name -> (units, long_name).
+# Units are CF/UDUNITS strings; the cycle counts are dimensionless per year.
+INDEX_METADATA: dict[str, tuple[str, str]] = {
+    "recession_mm_per_year": (
+        "mm year-1", "annual carbonate-stone recession (Lipfert karst term)"),
+    "recession_cumulative_mm": (
+        "mm", "cumulative carbonate-stone recession"),
+    "freeze_thaw_cycles_per_year": (
+        "year-1", "freeze-thaw cycles (tmin < 0 <= tmax, same-day precipitation "
+                  "above the wet-day threshold)"),
+    "salt_crystallization_cycles_per_year": (
+        "year-1", "downward crossings of the halite deliquescence RH (75.5 %)"),
+}
+
+
 # ---------------------------------------------------------------------------
 # Shared annual aggregation
 # ---------------------------------------------------------------------------
@@ -97,6 +128,18 @@ def annual_sum(
         [daily_values[years == year].sum(axis=0) for year in unique_years],
         axis=0,
     )
+
+
+def _annual_count(
+    events: np.ndarray,
+    unknown: np.ndarray,
+    years: np.ndarray,
+    unique_years: np.ndarray,
+) -> np.ndarray:
+    """Annual event count, NaN for a point-year containing any unknown day."""
+    counts = annual_sum(events.astype("float32"), years, unique_years)
+    counts[annual_sum(unknown, years, unique_years) > 0] = np.nan
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -133,12 +176,14 @@ def is_freeze_thaw_day(
     tmin_c: np.ndarray,
     tmax_c: np.ndarray,
     precip_mm: np.ndarray,
+    *,
+    wet_day_mm: float,
 ) -> np.ndarray:
     """
-    Boolean (n_times, n_points): day crosses 0 C (tmin < 0 <= tmax) with
-    same-day precipitation as the moisture-availability gate.
+    Boolean (n_times, n_points): day crosses 0 C (tmin < 0 <= tmax) on a wet
+    day (precip_mm > wet_day_mm), the moisture-availability gate.
     """
-    return (tmin_c < 0.0) & (tmax_c >= 0.0) & (precip_mm > 0.0)
+    return (tmin_c < 0.0) & (tmax_c >= 0.0) & (precip_mm > wet_day_mm)
 
 
 def freeze_thaw_cycles(
@@ -147,10 +192,20 @@ def freeze_thaw_cycles(
     precip_mm: np.ndarray,
     years: np.ndarray,
     unique_years: np.ndarray,
+    *,
+    wet_day_mm: float,
 ) -> np.ndarray:
     """Annual freeze-thaw cycle count, shape (n_years, n_points)."""
-    daily = is_freeze_thaw_day(tmin_c, tmax_c, precip_mm).astype("float32")
-    return annual_sum(daily, years, unique_years)
+    events = is_freeze_thaw_day(tmin_c, tmax_c, precip_mm, wet_day_mm=wet_day_mm)
+    unknown = ~(np.isfinite(tmin_c) & np.isfinite(tmax_c) & np.isfinite(precip_mm))
+    return _annual_count(events, unknown, years, unique_years)
+
+
+def _salt_unknown_days(rh_pct: np.ndarray) -> np.ndarray:
+    """Days whose crossing status is unknown: missing, or the day after one."""
+    unknown = ~np.isfinite(rh_pct)
+    unknown[1:] |= unknown[:-1].copy()
+    return unknown
 
 
 # ---------------------------------------------------------------------------
@@ -175,5 +230,50 @@ def salt_crystallization_cycles(
     unique_years: np.ndarray,
 ) -> np.ndarray:
     """Annual salt-crystallization cycle count, shape (n_years, n_points)."""
-    daily = is_salt_crystallization_day(rh_pct).astype("float32")
-    return annual_sum(daily, years, unique_years)
+    # A crossing on day t depends on day t-1 too, so a missing day also makes
+    # the following day unknown (possibly in the next year).
+    return _annual_count(is_salt_crystallization_day(rh_pct), _salt_unknown_days(rh_pct),
+                         years, unique_years)
+
+
+# ---------------------------------------------------------------------------
+# All indices at once (the entry point used by both writers)
+# ---------------------------------------------------------------------------
+
+def compute_damage_indices(
+    tmin_c: np.ndarray,
+    tmax_c: np.ndarray,
+    precip_mm: np.ndarray,
+    rh_pct: np.ndarray,
+    years: np.ndarray,
+    unique_years: np.ndarray | None = None,
+    *,
+    wet_day_mm: float,
+) -> dict[str, np.ndarray]:
+    """
+    Every damage index for the daily (n_times, n_points) arrays, one row per
+    entry of unique_years (default: every year present). Keys are the
+    INDEX_METADATA names.
+
+    A point-year with any NaN input day is NaN in every index, and the
+    cumulative recession is NaN from that year on.
+    """
+    if unique_years is None:
+        unique_years = np.unique(years)
+    any_missing = ~(np.isfinite(tmin_c) & np.isfinite(tmax_c)
+                    & np.isfinite(precip_mm) & np.isfinite(rh_pct))
+
+    recession_mm = annual_sum(daily_recession_um(precip_mm), years, unique_years) / 1000.0
+    freeze_thaw = _annual_count(
+        is_freeze_thaw_day(tmin_c, tmax_c, precip_mm, wet_day_mm=wet_day_mm),
+        any_missing, years, unique_years)
+    salt = _annual_count(is_salt_crystallization_day(rh_pct),
+                         any_missing | _salt_unknown_days(rh_pct), years, unique_years)
+    recession_mm[annual_sum(any_missing, years, unique_years) > 0] = np.nan
+
+    return {
+        "recession_mm_per_year": recession_mm,
+        "recession_cumulative_mm": np.cumsum(recession_mm, axis=0),
+        "freeze_thaw_cycles_per_year": freeze_thaw,
+        "salt_crystallization_cycles_per_year": salt,
+    }

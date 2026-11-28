@@ -25,12 +25,14 @@ New features added for improved terrain and sea-breeze representation:
       Reference: PRISM coastal-trajectory model (Daly et al. 2003);
                  Effective fetch (Rao et al. 2018).
 
-  dem_northness : cos(aspect) from the high-resolution DEM (delos_mapzen_s2coast.tif).
-      +1 = north-facing, −1 = south-facing.  Encodes differential solar radiation
-      and exposure to the Etesian / Meltemi northerly winds.
-      Only computed where the DEM covers the point; falls back to 0.0 elsewhere.
+  dem_northness : northward component of the direction the slope faces
+      (downslope), from the high-resolution DEM (delos_mapzen_s2coast.tif).
+      +1 = north-facing, −1 = south-facing, 0 = flat (aspect_components).
+      Encodes differential solar radiation and exposure to the Etesian /
+      Meltemi northerly winds.  Only computed where the DEM covers the point;
+      0.0 elsewhere.
 
-  dem_eastness  : sin(aspect) from the high-resolution DEM.
+  dem_eastness  : eastward component of the facing direction.
       +1 = east-facing, −1 = west-facing.
 
   dem_slope_deg : terrain slope in degrees from the high-resolution DEM.
@@ -60,8 +62,9 @@ DATA REQUIREMENTS
   S2Coast-2023 shapefile : for coast_dist_km, is_island, and directional fetch.
   delos_mapzen_s2coast.tif : for dem_northness, dem_eastness, dem_slope_deg,
                               tpi_500m, tpi_2000m, svf.
-    All DEM features fall back to 0.0 when the TIF is not present or when the
-    point lies outside the raster extent (e.g. mainland/large-island stations).
+    All DEM features fall back to neutral values (0.0; svf = 1.0) when the TIF
+    is not present or the point lies outside the raster extent, which is the
+    case for every station.
 
 CACHING
 -------
@@ -69,8 +72,6 @@ The S2Coast layers are loaded once per process and cached in _cache.
 The DEM raster array is loaded once and cached in _dem_cache.
 """
 from __future__ import annotations
-
-from pathlib import Path
 
 import geopandas as gpd
 import numpy as np
@@ -171,8 +172,6 @@ def _load_dem() -> dict | None:
         elev   = src.read(1).astype(np.float32)        # (rows, cols)
         nodata = src.nodata
         tf     = src.transform
-        crs    = src.crs
-        res    = src.res                               # (row_size_deg, col_size_deg)
 
     # Mask nodata → NaN
     if nodata is not None:
@@ -181,7 +180,6 @@ def _load_dem() -> dict | None:
     n_rows, n_cols = elev.shape
 
     # Approximate pixel size in metres at the raster's mean latitude
-    # res = (pixel_height_deg, pixel_width_deg) in rasterio
     lat_c   = (tf.f + tf.e * n_rows / 2)              # centre latitude (approx)
     cos_lat = np.cos(np.radians(abs(lat_c)))
     py_m    = abs(tf.e) * 111_320.0                    # north-south pixel in metres
@@ -219,7 +217,7 @@ def compute_geo_features(locations: pd.DataFrame) -> pd.DataFrame:
       fetch_N_km, fetch_NE_km, fetch_E_km, fetch_SE_km,
       fetch_S_km, fetch_SW_km, fetch_W_km, fetch_NW_km
 
-    From DEM (Delos points where TIF covers; 0 elsewhere):
+    From DEM (Delos points where the TIF covers; neutral 0, svf = 1 elsewhere):
       dem_northness, dem_eastness, dem_slope_deg,
       tpi_500m, tpi_2000m, svf
     """
@@ -376,6 +374,32 @@ def _collect_intersection_distances(origin: Point, geom) -> list[float]:
 # DEM-derived features
 # ---------------------------------------------------------------------------
 
+# Below this gradient (m/m, 1 mm per km) terrain counts as flat: its aspect is
+# undefined, and arctan2 would turn a signed zero into a full ±1 component.
+_FLAT_SLOPE = 1e-6
+
+
+def aspect_components(dz_dx_east, dz_dy_north):
+    """
+    (northness, eastness) of the direction a slope FACES, from the elevation
+    gradient (metres per metre, eastward and northward).
+
+    The facing direction is downslope (GIS aspect): +1 northness is a
+    north-facing slope, +1 eastness an east-facing one. Flat terrain (gradient
+    below _FLAT_SLOPE) is (0, 0). Station cerra_northness and Delos
+    dem_northness meet in the same zone memberships, so both come from here.
+    Works on scalars and arrays.
+    """
+    dz_dx_east = np.asarray(dz_dx_east, dtype=float)
+    dz_dy_north = np.asarray(dz_dy_north, dtype=float)
+    magnitude = np.hypot(dz_dx_east, dz_dy_north)
+    sloped = magnitude > _FLAT_SLOPE
+    safe = np.where(sloped, magnitude, 1.0)
+    northness = np.where(sloped, -dz_dy_north / safe, 0.0)
+    eastness = np.where(sloped, -dz_dx_east / safe, 0.0)
+    return northness, eastness
+
+
 def _dem_features_at(lat: float, lon: float, dem: dict) -> dict:
     """
     Compute DEM-derived features for one (lat, lon) point.
@@ -401,8 +425,10 @@ def _dem_features_at(lat: float, lon: float, dem: dict) -> dict:
     except Exception:
         return _zero
 
-    row_c = int(round(row_f))
-    col_c = int(round(col_f))
+    # rowcol(op=float) puts pixel r's edges at r and r + 1, so the pixel
+    # containing the point is the floor; rounding would shift half a pixel.
+    row_c = int(np.floor(row_f))
+    col_c = int(np.floor(col_f))
 
     if not (0 <= row_c < n_rows and 0 <= col_c < n_cols):
         return _zero
@@ -417,19 +443,16 @@ def _dem_features_at(lat: float, lon: float, dem: dict) -> dict:
     patch = elev[r0:r1, c0:c1]
 
     if patch.shape == (3, 3) and not np.any(np.isnan(patch)):
-        # Central-difference in row (south) and col (east) directions
-        # Note: rows increase southward, so d/drow = southward derivative
-        dz_drow = (patch[2, :].mean() - patch[0, :].mean()) / (2 * py_m)
-        dz_dcol = (patch[:, 2].mean() - patch[:, 0].mean()) / (2 * px_m)
-        # northward derivative = -dz_drow (south is positive row direction)
-        dz_dy_north =  -dz_drow
-        dz_dx_east  =   dz_dcol
+        # Central differences per row and per column, turned into metres with
+        # the transform's signs: a north-up raster (tf.e < 0) has rows running
+        # south, and nothing here should depend on that.
+        dz_drow = (patch[2, :].mean() - patch[0, :].mean()) / 2
+        dz_dcol = (patch[:, 2].mean() - patch[:, 0].mean()) / 2
+        dz_dy_north = dz_drow / np.copysign(py_m, tf.e)
+        dz_dx_east  = dz_dcol / np.copysign(px_m, tf.a)
 
-        slope_rad   = np.arctan(np.hypot(dz_dx_east, dz_dy_north))
-        aspect_rad  = np.arctan2(dz_dx_east, dz_dy_north)   # from N, clockwise = E
-        northness   = float(np.cos(aspect_rad))
-        eastness    = float(np.sin(aspect_rad))
-        slope_deg   = float(np.degrees(slope_rad))
+        slope_deg = float(np.degrees(np.arctan(np.hypot(dz_dx_east, dz_dy_north))))
+        northness, eastness = (float(v) for v in aspect_components(dz_dx_east, dz_dy_north))
     else:
         northness = 0.0
         eastness  = 0.0

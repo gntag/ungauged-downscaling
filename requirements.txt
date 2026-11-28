@@ -1,8 +1,10 @@
 # Delos downscaling pipeline — Python dependencies
 # Install with:  pip install -r requirements.txt
 #
-# Versions are left unpinned; the pipeline targets Python >= 3.10
-# (config.py uses PEP 604 built-in generics such as list[str]).
+# Versions are left unpinned except where an API break matters; the pipeline
+# targets Python >= 3.10: X | None unions in signatures evaluated at import
+# (PEP 604, e.g. downscaling/bias_correct.py) need 3.10, and module-level
+# built-in generics such as list[str] (PEP 585) need 3.9.
 
 # --- Core numerics / data ---
 numpy
@@ -13,11 +15,14 @@ scipy
 lightgbm
 scikit-learn      # downscaling/fold_manifest.py — KMeans spatial-fold blocking
 
-# --- NetCDF / Zarr I/O ---
+# --- NetCDF / Zarr / Parquet I/O ---
 xarray
-zarr
-numcodecs
+# Every Zarr writer uses the zarr-2 API (zarr.open + create_dataset, Blosc
+# compressor objects), which zarr 3 changed; xarray needs zarr >= 2.18.
+zarr>=2.18,<3
+numcodecs>=0.10   # zarr 2.18's own floor; Blosc compressors (tested with 0.15)
 netCDF4
+pyarrow           # parquet engine for pandas (caches, OOF archives, fold manifest)
 
 # --- Geospatial ---
 geopandas

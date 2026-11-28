@@ -8,7 +8,7 @@ OVERVIEW
 --------
 The module provides two related but distinct functions:
 
-  compute_zone_memberships(features, delos_context)
+  compute_zone_memberships(features, northness_col="dem_northness")
       For each location (station or Delos point), compute a soft membership
       weight for each of the N_ZONES micro-climate zones defined in config.py.
       Memberships are Gaussian kernels in a normalised (coast, elevation,
@@ -29,14 +29,16 @@ ZONE ARCHITECTURE
 -----------------
 Zone definitions live in config.ZONE_DEFINITIONS.  Each zone is characterised
 by a center and per-dimension sigma in the normalised space:
-  coast_norm = 1 − coast_dist_km / ZONE_COAST_MAX_KM   (clipped to [0, 1])
-  elev_norm  = elevation_m / ZONE_ELEV_MAX_M            (clipped to [0, 1])
-  northness  = dem_northness or cerra_northness          (−1 to +1)
+  coast_norm = 1 − log1p(coast_dist_km) / ZONE_COAST_MAX_KM   (clipped to [0, 1];
+               coast_dist_km is raw km, ZONE_COAST_MAX_KM is in log1p-km)
+  elev_norm  = elevation_m / ZONE_ELEV_MAX_M                    (clipped to [0, 1])
+  northness  = dem_northness (Delos) or cerra_northness (stations), −1 to +1,
+               +1 = north-facing slope (geo_features.aspect_components)
 
-Using the geometric mean of per-dimension Gaussian kernels gives a smooth,
-direction-aware zone membership that avoids hard boundaries.  A Delos shoreline
-point at the north coast gets high membership in "N-Coastal" and low membership
-in "S-Coastal" and "Ridge", with no discontinuous step at any boundary.
+The product of per-dimension Gaussian kernels, normalised across zones, gives
+a smooth, direction-aware zone membership with no hard boundaries.  A
+north-facing Delos shoreline point gets high membership in "N-Coastal" and low
+membership in "S-Coastal" and "Ridge", with no discontinuous step anywhere.
 
 NORMALISATION
 -------------
@@ -49,7 +51,7 @@ USAGE
   from downscaling.similarity import compute_zone_memberships, compute_zone_similarity
 
   # Delos zone memberships (n_delos_points × n_zones DataFrame)
-  delos_memberships = compute_zone_memberships(delos_features, context="delos")
+  delos_memberships = compute_zone_memberships(delos_features, northness_col="dem_northness")
 
   # Station similarity per zone (dict: zone_idx → pd.Series indexed by station_id)
   zone_weights = compute_zone_similarity(station_features, delos_features,
@@ -169,6 +171,8 @@ def compute_zone_similarity(
     delos_features     : Same columns but for Delos grid points (id column).
     delos_memberships  : DataFrame from compute_zone_memberships(delos_features),
                          indexed by Delos id, columns zone_0 … zone_{N-1}.
+                         Aligned to delos_features by id; a Delos row without
+                         a membership raises.
 
     Returns
     -------
@@ -179,16 +183,24 @@ def compute_zone_similarity(
     # coast_dist_km is transformed to log1p space here so that zone centroids
     # are computed in the same space as compute_zone_memberships, which uses
     # log1p(coast_dist_km) for zone placement.
-    delos_num = delos_features.rename(columns={"id": "station_id"}) \
-                               .select_dtypes(include="number").copy()
+    delos_features = delos_features.rename(columns={"id": "station_id"})
+    delos_num = delos_features.select_dtypes(include="number").copy()
     if "coast_dist_km" in delos_num.columns:
         delos_num["coast_dist_km"] = np.log1p(delos_num["coast_dist_km"].clip(0))
+
+    # Memberships are applied row by row, so they must follow the features' ids.
+    aligned = delos_memberships.reindex(delos_features["station_id"].to_numpy())
+    if aligned.isna().any().any():
+        raise ValueError(
+            f"{int(aligned.isna().any(axis=1).sum())} Delos points have no zone "
+            "membership; delos_memberships must cover every row of delos_features."
+        )
 
     zone_weights: dict[int, pd.Series] = {}
 
     for k in range(N_ZONES):
         zone_col    = f"zone_{k}"
-        zone_w      = delos_memberships[zone_col].values  # (n_delos_points,)
+        zone_w      = aligned[zone_col].to_numpy()  # (n_delos_points,), in feature order
         total_w     = zone_w.sum()
 
         if total_w == 0:

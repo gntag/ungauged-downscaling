@@ -1,8 +1,8 @@
 """
 metrics.py
 ==========
-The Step 2 metric and guardrail framework (AGENTS.md (Part B)
-section 2.3): core skill metrics computed both station-weighted and
+The Step 2 metric and guardrail framework (AGENTS.md §11.1, "Scoring"):
+core skill metrics computed both station-weighted and
 region-weighted (region = spatial_fold, so dense mainland clusters don't
 dominate island performance), variable-specific guardrails, and paired
 station-block bootstrap confidence intervals for the delta between two
@@ -16,14 +16,16 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from downscaling.config import PRECIP_OCCURRENCE_MM
+
 _CORE_METRICS = ["mae", "rmse", "bias", "deseasonalized_spearman", "variance_ratio"]
 
 
 def compute_core_metrics(df: pd.DataFrame, obs_col: str, pred_col: str) -> dict:
     """
     MAE, RMSE, mean bias, deseasonalized Spearman correlation, and the
-    ratio of predicted to observed variability (plan section 2.3's
-    "Always include" metric set), computed over every row of df.
+    ratio of predicted to observed variability (the core metric set of
+    AGENTS.md §11.1), computed over every row of df.
 
     Deseasonalization subtracts each station's own per-calendar-month mean
     from both series before computing Spearman rho, so the metric reflects
@@ -98,11 +100,10 @@ def compute_metric_table(oof: pd.DataFrame, variable_spec: dict[str, tuple[str, 
 
 def compute_guardrails(df: pd.DataFrame, var: str, obs_col: str, pred_col: str) -> dict:
     """
-    Variable-specific mandatory guardrails from the plan's metrics table
-    (section 2.3): temperature gets TXx/TNn and P05/P95 bias; precipitation
-    gets wet-day frequency, SDII, Rx1day, P95/P99 bias; wind/gust/RH get a
-    P95/P99 tail-bias guardrail. All values are pred-minus-obs bias in the
-    variable's native units.
+    Variable-specific mandatory guardrails (AGENTS.md §11.1): temperature gets TXx/TNn and P05/P95 bias; precipitation
+    gets wet-day frequency (days above PRECIP_OCCURRENCE_MM), SDII, Rx1day,
+    P95/P99 bias; wind/gust/RH get a P95/P99 tail-bias guardrail. All values
+    are pred-minus-obs bias in the variable's native units.
     """
     tmp = df.dropna(subset=[obs_col, pred_col]).copy()
     if tmp.empty:
@@ -118,9 +119,8 @@ def compute_guardrails(df: pd.DataFrame, var: str, obs_col: str, pred_col: str) 
         guardrails["p95_bias"] = float(np.percentile(tmp[pred_col], 95) - np.percentile(tmp[obs_col], 95))
 
     elif var == "precip":
-        wet_thresh = 0.1
-        obs_wet = tmp[obs_col] > wet_thresh
-        pred_wet = tmp[pred_col] > wet_thresh
+        obs_wet = tmp[obs_col] > PRECIP_OCCURRENCE_MM
+        pred_wet = tmp[pred_col] > PRECIP_OCCURRENCE_MM
         guardrails["wet_day_freq_bias"] = float(pred_wet.mean() - obs_wet.mean())
 
         obs_sdii = tmp.loc[obs_wet, obs_col].mean() if obs_wet.any() else np.nan
@@ -156,10 +156,9 @@ def paired_bootstrap_ci(
 ) -> tuple[float, float, float]:
     """
     Paired station-block bootstrap confidence interval for
-    metric_fn(error_a) - metric_fn(error_b) (plan section 2.3: "Use paired
-    station/block bootstrap confidence intervals for every delta from
-    LightGBM; a small mean improvement with an interval spanning zero is
-    not evidence of superiority.").
+    metric_fn(error_a) - metric_fn(error_b). Every delta from LightGBM gets
+    one (AGENTS.md §16, Step 2 rules): a small mean improvement whose
+    interval spans zero is not evidence of superiority.
 
     Resamples whole stations with replacement (not individual rows), so
     within-station day-to-day autocorrelation doesn't inflate confidence.
