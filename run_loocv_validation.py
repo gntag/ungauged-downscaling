@@ -273,7 +273,9 @@ def _fold_output(
     CERRA precipitation as _CUBIC_PRECIP (the EQM blend's input).
     """
     keys = ["station_id", "date"]
-    obs = s_stations[keys + list(OBS_COLUMNS)].rename(columns=OBS_COLUMNS)
+    # rh_dp_pct exists only in archives built with the derived dew-point RH
+    obs_cols = [c for c in OBS_COLUMNS if c in s_stations.columns]
+    obs = s_stations[keys + obs_cols].rename(columns=OBS_COLUMNS)
     nearest = s_nearest.rename(columns={"id": "station_id"})
     cubic = s_cerra[["id", "date", "cerra_precip"]].rename(
         columns={"id": "station_id", "cerra_precip": _CUBIC_PRECIP}

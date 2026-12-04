@@ -90,6 +90,7 @@ from downscaling.config import (
     PRECIP_OCCURRENCE_MM,
     QUANTILES,
     RESIDUAL_BASELINE,
+    RH_FROM_DEWPOINT,
     VARIABLE_CERRA_FEATURES,
     VARIABLE_GEO_FEATURES,
 )
@@ -222,7 +223,8 @@ def feature_stamp() -> str:
                 for var in ALL_VARS}
     # A residual booster predicts obs − baseline, so the baselines are part of
     # what its output means.
-    definition = {"features": features, "residual_baseline": RESIDUAL_BASELINE}
+    definition = {"features": features, "residual_baseline": RESIDUAL_BASELINE,
+                  "rh_from_dewpoint": RH_FROM_DEWPOINT}
     digest = hashlib.sha1(json.dumps(definition, sort_keys=True).encode()).hexdigest()[:8]
     return f"geo-v{GEO_CACHE_VERSION} derived-v{_DERIVED_FEATURES_VERSION} features-{digest}"
 
@@ -362,11 +364,31 @@ def add_derived_features(df: pd.DataFrame) -> None:
     else:
         df["wind_terrain_align"] = 0.0
 
+    # The RH definition a row is predicted in: always the ECA&D daily mean RH
+    # (0); only the dew-point training rows carry 1 (_with_dewpoint_rh).
+    df["rh_definition"] = 0.0
+
     # CERRA's own diurnal range and the position of its daily mean in it: the
     # baselines of the dtr and skew models (floored / clipped as the targets are).
     if {"cerra_tmin", "cerra_tmax", "cerra_tmean"} <= set(df.columns):
         df["cerra_dtr"] = np.maximum(df["cerra_tmax"] - df["cerra_tmin"], MIN_DTR_C)
         df["cerra_skew"] = ((df["cerra_tmean"] - df["cerra_tmin"]) / df["cerra_dtr"]).clip(*_SKEW_CLIP)
+
+
+def _with_dewpoint_rh(training_df: pd.DataFrame, ecad: pd.DataFrame, target_col: str) -> pd.DataFrame:
+    """
+    The RH training rows: the ECA&D rows (rh_definition 0) and, with
+    RH_FROM_DEWPOINT, the dew-point RH rows as rows of their own
+    (rh_definition 1, the value in the target column). A station-day with both
+    gives both rows, which is what lets the model learn the definition offset;
+    no observation is changed.
+    """
+    ecad = ecad.assign(rh_definition=0.0)
+    if not RH_FROM_DEWPOINT or "rh_dp_pct" not in training_df.columns:
+        return ecad
+    dewpoint = training_df.dropna(subset=["rh_dp_pct"])
+    dewpoint = dewpoint.assign(rh_definition=1.0, **{target_col: dewpoint["rh_dp_pct"]})
+    return pd.concat([ecad, dewpoint], ignore_index=True)
 
 
 def add_target_columns(df: pd.DataFrame) -> None:
@@ -460,6 +482,8 @@ def train_all(
         feature_cols = VARIABLE_CERRA_FEATURES[var] + VARIABLE_GEO_FEATURES.get(var, GEO_FEATURES)
         available    = [c for c in feature_cols if c in training_df.columns]
         sub          = training_df.dropna(subset=[target_col])
+        if var == "rh":
+            sub = _with_dewpoint_rh(training_df, sub, target_col)
 
         if len(sub) < _MIN_ROWS:
             warnings.warn(f"{var}: {len(sub)} rows with {target_col} (< {_MIN_ROWS}); "

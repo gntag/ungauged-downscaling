@@ -43,6 +43,7 @@ OBS_COLUMNS = {
     "tmean_c": "obs_tmean_c", "tmin_c": "obs_tmin_c", "tmax_c": "obs_tmax_c",
     "rh_pct": "obs_rh_pct", "prcp_mm": "obs_prcp_mm",
     "wdsp_ms": "obs_wdsp_ms", "gust_ms": "obs_gust_ms",
+    "rh_dp_pct": "obs_rh_dp_pct",
 }
 
 # Checkpoints inside each fold directory, so an interrupted run resumes.
@@ -280,7 +281,9 @@ def run_grouped_cv(
         pred_input = build_training_df(test_stations, test_cerra, test_geo, {}, test_memberships)
         preds = predict_oof(pred_input, test_memberships, models)
 
-        obs = test_stations[["station_id", "date"] + list(OBS_COLUMNS)].rename(columns=OBS_COLUMNS)
+        # rh_dp_pct exists only in archives built with the derived dew-point RH
+        obs_cols = [c for c in OBS_COLUMNS if c in test_stations.columns]
+        obs = test_stations[["station_id", "date"] + obs_cols].rename(columns=OBS_COLUMNS)
         fold_result = obs.merge(preds, on=["station_id", "date"], how="left")
         fold_result = add_precip_eqm(fold_result, train_stations, train_cerra, test_cerra)
         fold_result["spatial_fold"] = k

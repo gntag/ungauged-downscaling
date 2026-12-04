@@ -283,6 +283,11 @@ RESIDUAL_BASELINE: dict[str, str] = {
 EARLY_STOPPING_PATIENCE: int | None = 50
 INNER_VALIDATION_FRACTION = 0.2
 
+# Train RH also on the archive's hurs_dewpoint (RH of GSOD's daily mean
+# temperature and dew point), as rows of their own with rh_definition = 1.
+# It adds 109 stations without ECA&D RH, 20 of them low coastal Aegean.
+RH_FROM_DEWPOINT = True
+
 
 # Mapping: pipeline variable name → CERRA predictor columns expected in the
 # feature matrix.  Entries are ordered by variable importance (primary feature
@@ -390,7 +395,9 @@ VARIABLE_GEO_FEATURES: dict[str, list[str]] = {
     "tmean":  GEO_FEATURES,
     "tmin":   GEO_FEATURES,
     "tmax":   GEO_FEATURES,
-    "rh":     GEO_FEATURES,
+    # rh_definition: 0 = ECA&D daily mean RH, 1 = RH of the daily mean T and Td
+    # (GSOD dew point, RH_FROM_DEWPOINT); prediction always uses 0.
+    "rh":     GEO_FEATURES + ["rh_definition"],
     "precip": _GEO_PRECIP,
     "wind":   _GEO_WIND,
     "gust":   _GEO_WIND,

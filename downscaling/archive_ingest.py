@@ -44,6 +44,9 @@ _VARIABLE_TO_COLUMN = {
     "pr":      "prcp_mm",
     "sfcWind": "wdsp_ms",
     "gust":    "gust_ms",
+    # RH of GSOD's daily mean temperature and dew point (the archive's derived
+    # variable); not the daily mean RH of hurs, so a column of its own.
+    "hurs_dewpoint": "rh_dp_pct",
 }
 
 
@@ -164,7 +167,7 @@ def load_consolidated_archive(
     Returns
     -------
     DataFrame with columns: station_id, date, lat, lon, elevation_m, name,
-    tmean_c, tmin_c, tmax_c, rh_pct, prcp_mm, wdsp_ms, gust_ms
+    tmean_c, tmin_c, tmax_c, rh_pct, prcp_mm, wdsp_ms, gust_ms, rh_dp_pct
     (one row per canonical_station_id x date that has at least one variable).
     """
     parts = sorted(glob.glob(str(Path(consolidated_dir) / "observations_consolidated" / "*.parquet")))
