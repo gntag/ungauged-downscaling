@@ -37,6 +37,7 @@ caller's current locations after loading.
 """
 from __future__ import annotations
 
+import os
 import warnings
 from pathlib import Path
 from typing import Callable
@@ -93,14 +94,30 @@ def cached_by_id(
                                ignore_index=True)[list(fresh.columns)]
             record = pd.concat([record[~record["id"].isin(done)], new_record], ignore_index=True)
         path.parent.mkdir(parents=True, exist_ok=True)
-        cached.to_parquet(path)
+        write_parquet_atomic(cached, path)
         dirty = True
     else:
         print(f"   cache {path.name}: all {len(locations)} locations present")
 
     if dirty:
-        record.to_parquet(record_path)
+        write_parquet_atomic(record, record_path)
     return cached[cached["id"].isin(set(locations["id"]))].reset_index(drop=True)
+
+
+def write_parquet_atomic(df: pd.DataFrame, path: Path, **kwargs) -> None:
+    """
+    Write ``df`` to ``path`` so that an interrupted write (an outage, a kill)
+    never leaves a truncated file: write a sibling ``.part`` file, then rename
+    it over the target. A truncated cache would cost hours to rebuild, and a
+    truncated per-station file would be skipped on resume as finished.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".part")
+    try:
+        df.to_parquet(tmp, **kwargs)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _load_valid(

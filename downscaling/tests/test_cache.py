@@ -143,3 +143,33 @@ def test_load_delos_points_ids_are_row_positions(tmp_path):
     assert list(pts.columns) == ["id", "lat", "lon", "elevation_m"]
     assert pts["id"].tolist() == [0, 1]
     assert pts["elevation_m"].tolist() == [3.0, 40.0]
+
+
+def test_atomic_parquet_write_keeps_the_old_file_when_interrupted(tmp_path, monkeypatch):
+    from downscaling.cache import write_parquet_atomic
+
+    target = tmp_path / "cache.parquet"
+    pd.DataFrame({"a": [1]}).to_parquet(target)
+
+    def interrupted(self, path, *args, **kwargs):
+        with open(path, "wb") as fh:
+            fh.write(b"PAR1 truncated")
+        raise OSError("power lost mid-write")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", interrupted)
+    with pytest.raises(OSError):
+        write_parquet_atomic(pd.DataFrame({"a": [2]}), target)
+    monkeypatch.undo()
+
+    assert pd.read_parquet(target)["a"].tolist() == [1]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cache.parquet"]
+
+
+def test_atomic_parquet_write_replaces_the_file(tmp_path):
+    from downscaling.cache import write_parquet_atomic
+
+    target = tmp_path / "cache.parquet"
+    pd.DataFrame({"a": [1]}).to_parquet(target)
+    write_parquet_atomic(pd.DataFrame({"a": [2, 3]}), target, index=False)
+    assert pd.read_parquet(target)["a"].tolist() == [2, 3]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cache.parquet"]

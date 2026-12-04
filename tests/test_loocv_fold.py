@@ -93,3 +93,23 @@ def test_duplicate_partners_are_the_pinned_groups():
     assert groups["x"] == {"y", "z"} and groups["z"] == {"x", "y"}
     assert groups["p"] == {"q"}
     assert "w" not in groups
+
+
+def test_an_interrupted_fold_write_leaves_no_file_to_skip(tmp_path, monkeypatch):
+    """A restart skips stations whose file exists, so a cut mid-write must leave none."""
+    import pandas as pd
+
+    monkeypatch.setattr(rl, "load_pinnable_duplicate_pairs", lambda _dir: None)
+    monkeypatch.setattr(rl, "_duplicate_partners", lambda _pairs: {})
+    fold = pd.DataFrame({"station_id": ["ecad:1"], "date": pd.to_datetime(["1990-01-01"])})
+    monkeypatch.setattr(rl, "_run_fold", lambda *a, **k: fold)
+
+    def interrupted(self, path, *args, **kwargs):
+        with open(path, "wb") as fh:
+            fh.write(b"PAR1 truncated")
+        raise OSError("power lost mid-write")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", interrupted)
+    with pytest.raises(OSError):
+        rl._loocv_over(["ecad:1"], tmp_path, False, (None, None, None, None), None)
+    assert list(tmp_path.iterdir()) == []

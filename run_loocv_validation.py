@@ -42,7 +42,13 @@ from downscaling.archive_ingest import (
     load_pinnable_duplicate_pairs,
     load_station_observations,
 )
-from downscaling.cache import cerra_at, geo_at, load_delos_points, station_locations
+from downscaling.cache import (
+    cerra_at,
+    geo_at,
+    load_delos_points,
+    station_locations,
+    write_parquet_atomic,
+)
 from downscaling.config import (
     ELEVATION_OVERRIDES_PATH,
     PRECIP_EQM_ENABLE,
@@ -195,7 +201,7 @@ def _load_station_obs() -> pd.DataFrame:
     stations = load_station_observations(
         STATION_ARCHIVE_DIR, YEAR_START, YEAR_END, ELEVATION_OVERRIDES_PATH
     )
-    stations.to_parquet(_F_STATION_OBS)
+    write_parquet_atomic(stations, _F_STATION_OBS)
     return stations
 
 
@@ -359,7 +365,7 @@ def _loocv_over(
         merged = _run_fold(s, *data, zone_target=zone_target, partners=partners.get(s, set()))
         if merged is None:
             continue
-        merged.to_parquet(out_path, index=False)
+        write_parquet_atomic(merged, out_path, index=False)
         years = pd.to_datetime(merged["date"]).dt.year
         print(f"   Fold [{i}/{n}] DONE  {s}: {len(merged):,} rows "
               f"({years.min()}–{years.max()}), {time.time() - t0:.0f}s  -> {out_path.name}")
@@ -694,7 +700,7 @@ def _add_precip_eqm_to_dir(loocv_dir: Path) -> None:
             columns={"station_id": "id", _CUBIC_PRECIP: "cerra_precip"}
         )
         out = add_precip_eqm(d, donors, donors.rename(columns={"station_id": "id"}), target)
-        out.to_parquet(f, index=False)
+        write_parquet_atomic(out, f, index=False)
 
 
 def phase3_metrics() -> None:
