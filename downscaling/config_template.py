@@ -279,9 +279,12 @@ RESIDUAL_BASELINE: dict[str, str] = {
 # fraction of a variable's rows) are held out, the number of boosting rounds is
 # chosen on them (stop after EARLY_STOPPING_PATIENCE rounds without
 # improvement, never above the n_estimators cap), and the model is refit on
-# every training row with that number. None disables it.
+# every training row with that number. Only the RESIDUAL_BASELINE variables are
+# early-stopped. None disables it.
 EARLY_STOPPING_PATIENCE: int | None = 50
 INNER_VALIDATION_FRACTION = 0.2
+# Number of disjoint held-out fold sets; the median of their best rounds is used.
+INNER_VALIDATION_SPLITS = 3
 
 # Train RH also on the archive's hurs_dewpoint (RH of GSOD's daily mean
 # temperature and dew point), as rows of their own with rh_definition = 1.

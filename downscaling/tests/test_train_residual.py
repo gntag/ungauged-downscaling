@@ -13,7 +13,7 @@ import pytest
 
 from downscaling import train
 from downscaling.predict import predict_rows
-from downscaling.train import RESIDUAL_BASELINE, inner_validation_folds, train_all
+from downscaling.train import RESIDUAL_BASELINE, inner_validation_splits, train_all
 
 
 def _rows(n=1200, seed=0, n_folds=4):
@@ -69,29 +69,82 @@ def test_feature_stamp_changes_with_the_residual_baselines(monkeypatch):
     assert train.feature_stamp() != before
 
 
-def test_inner_validation_folds_hold_out_whole_training_folds():
-    folds = pd.Series(np.repeat([0, 1, 2, 3, 4], [100, 300, 50, 400, 150]).astype(float))
-    chosen = inner_validation_folds(folds, fraction=0.2, seed=0)
-    assert chosen and chosen < {0.0, 1.0, 2.0, 3.0, 4.0}
-    assert folds.isin(chosen).mean() >= 0.2
-    assert inner_validation_folds(folds, fraction=0.2, seed=0) == chosen      # deterministic
+def test_inner_validation_splits_hold_out_disjoint_whole_training_folds():
+    folds = pd.Series(np.repeat(np.arange(10), [100, 300, 50, 400, 150, 200, 80, 120, 60, 240]).astype(float))
+    splits = inner_validation_splits(folds, fraction=0.2, n_splits=3, seed=0)
+    assert len(splits) == 3
+    every = set(folds.unique())
+    for held in splits:
+        assert held and held < every
+        assert folds.isin(held).mean() >= 0.2
+    assert not (splits[0] & splits[1] or splits[0] & splits[2] or splits[1] & splits[2])
+    assert inner_validation_splits(folds, fraction=0.2, n_splits=3, seed=0) == splits   # deterministic
+
+
+def test_inner_validation_splits_with_few_folds_never_hold_out_everything():
+    folds = pd.Series(np.repeat([0.0, 1.0], [100, 100]))
+    splits = inner_validation_splits(folds, fraction=0.2, n_splits=3, seed=0)
+    assert splits == [{0.0}, {1.0}] or splits == [{1.0}, {0.0}]
 
 
 def test_inner_validation_needs_two_folds():
     with pytest.raises(ValueError, match="fold"):
-        inner_validation_folds(pd.Series([3.0] * 10 + [np.nan] * 5), fraction=0.2, seed=0)
+        inner_validation_splits(pd.Series([3.0] * 10 + [np.nan] * 5), fraction=0.2, seed=0)
 
 
 def test_stations_outside_the_manifest_always_train():
     folds = pd.Series([0.0] * 50 + [1.0] * 50 + [np.nan] * 50)
-    assert np.nan not in inner_validation_folds(folds, fraction=0.2, seed=0)
+    for held in inner_validation_splits(folds, fraction=0.2, seed=0):
+        assert np.nan not in held
+
+
+def test_boost_refits_with_the_median_of_the_splits_best_rounds(monkeypatch):
+    best = iter([40, 7, 210])
+    final_rounds = []
+
+    class _Fake:
+        def __init__(self, best_iteration):
+            self.best_iteration = best_iteration
+
+    def fake_train(params, data, num_boost_round, valid_sets=None, callbacks=None):
+        if valid_sets is not None:
+            return _Fake(next(best))
+        final_rounds.append(num_boost_round)
+        return _Fake(0)
+
+    monkeypatch.setattr(train.lgb, "train", fake_train)
+    n = 30
+    masks = [np.arange(n) % 3 == k for k in range(3)]
+    params = {**train._LGB_BASE, "objective": "regression"}
+    train._boost(params, np.zeros((n, 2)), np.zeros(n), np.ones(n), None, valid=masks)
+    assert final_rounds == [40]
+
+
+def test_only_residual_variables_are_early_stopped(tmp_path, monkeypatch):
+    calls = []
+    real_boost = train._boost
+
+    def spy(params, X, y, w, n_boost, valid=None, **kw):
+        calls.append(valid is not None)
+        return real_boost(params, X, y, w, n_boost, valid, **kw)
+
+    monkeypatch.setattr(train, "_boost", spy)
+    df = _rows()
+    df["prcp_mm"] = np.where(np.random.default_rng(3).random(len(df)) < 0.4,
+                             np.random.default_rng(4).gamma(1.0, 5.0, len(df)), 0.0)
+    df["cerra_precip"] = df["prcp_mm"] * 0.8
+    train_all(df, tmp_path, vars=["precip"], fast=True, early_stopping=True)
+    assert calls and not any(calls)
+    calls.clear()
+    train_all(df, tmp_path, vars=["tmean"], fast=True, early_stopping=True)
+    assert calls and all(calls)
 
 
 def test_early_stopping_stops_early_on_noise_and_runs_long_on_signal():
     rng = np.random.default_rng(1)
     n = 6000
     X = rng.normal(size=(n, 3))
-    valid = np.arange(n) >= 4800
+    valid = [np.arange(n) >= 4800]
     w = np.ones(n)
     params = {**train._LGB_BASE, "objective": "regression", "n_estimators": 300}
     noise = train._boost(params, X, rng.normal(size=n), w, None, valid=valid, patience=20)

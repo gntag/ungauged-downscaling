@@ -86,6 +86,7 @@ from downscaling.config import (
     EXTREME_SAMPLE_WEIGHT,
     GEO_FEATURES,
     INNER_VALIDATION_FRACTION,
+    INNER_VALIDATION_SPLITS,
     MONTHLY_LAPSE_RATES,
     PRECIP_OCCURRENCE_MM,
     QUANTILES,
@@ -445,10 +446,13 @@ def train_all(
     model_dir   : directory where .txt files are written
     vars        : if not None, only train models for these variable names
     fast        : 20 boosting rounds per model, for tests and development
-    early_stopping : choose each booster's number of rounds on whole held-out
-                  training folds (inner_validation_folds, per variable), then
-                  refit on all rows with it; needs a ``spatial_fold`` column
-                  (NaN = a station outside the manifest, always trained on).
+    early_stopping : for the RESIDUAL_BASELINE variables, choose each booster's
+                  number of rounds on whole held-out training folds
+                  (inner_validation_splits, per variable; median over the
+                  splits), then refit on all rows with it; needs a
+                  ``spatial_fold`` column (NaN = a station outside the
+                  manifest, always trained on). Other variables keep the
+                  fixed number of rounds.
 
     Returns
     -------
@@ -501,10 +505,13 @@ def train_all(
         if baseline is not None:
             forward = TARGET_TRANSFORM.get(var, (lambda v: v, None))[0]
             y = forward(y) - forward(sub[baseline].values)
+        # Only residual models are early-stopped: stopping them early leaves
+        # CERRA plus an offset, whereas an early-stopped absolute model (e.g.
+        # precipitation) loses CERRA's day-to-day signal.
         valid = None
-        if early_stopping:
-            valid = sub["spatial_fold"].isin(
-                inner_validation_folds(sub["spatial_fold"], INNER_VALIDATION_FRACTION)).values
+        if early_stopping and baseline is not None:
+            valid = [sub["spatial_fold"].isin(held).values
+                     for held in inner_validation_splits(sub["spatial_fold"], INNER_VALIDATION_FRACTION)]
 
         if var in ZONE_VARS:
             levels = [0.5] if var in POINT_ONLY_VARS else QUANTILES
@@ -545,34 +552,40 @@ def _save(booster: lgb.Booster, name: str, model_dir: Path, models: dict) -> Non
     models[name] = booster
 
 
-def inner_validation_folds(folds: pd.Series, fraction: float, seed: int = 0) -> set:
+def inner_validation_splits(folds: pd.Series, fraction: float,
+                            n_splits: int = INNER_VALIDATION_SPLITS, seed: int = 0) -> list[set]:
     """
-    The training folds held out to choose the number of boosting rounds:
-    whole folds in a seeded random order until they hold ``fraction`` of the
-    rows with a fold, always leaving at least one fold to fit on. Rows without
-    a fold (stations outside the manifest) are never held out.
+    Up to ``n_splits`` disjoint sets of training folds, each held out once to
+    choose the number of boosting rounds. Whole folds are taken in a seeded
+    random order until a set holds ``fraction`` of the rows with a fold; a set
+    never holds every fold, and a last set short of ``fraction`` is dropped.
+    Rows without a fold (stations outside the manifest) are never held out.
     """
     counts = folds.dropna().value_counts().sort_index()
     if len(counts) < 2:
         raise ValueError(f"early stopping needs at least two training folds, found {len(counts)}")
     order = np.random.default_rng(seed).permutation(counts.index.to_numpy())
-    chosen, held = set(), 0
-    for fold in order[:-1]:
+    splits, chosen, held = [], set(), 0
+    for fold in order:
         chosen.add(fold)
         held += counts[fold]
-        if held >= fraction * counts.sum():
-            break
-    return chosen
+        if held >= fraction * counts.sum() or len(chosen) == len(counts) - 1:
+            splits.append(chosen)
+            if len(splits) == n_splits:
+                break
+            chosen, held = set(), 0
+    return splits
 
 
-def _boost(params: dict, X, y, w, n_boost: int | None, valid: np.ndarray | None = None,
+def _boost(params: dict, X, y, w, n_boost: int | None, valid: list[np.ndarray] | None = None,
            patience: int | None = EARLY_STOPPING_PATIENCE) -> lgb.Booster:
     """
     lgb.train for ``n_boost`` rounds, or the params' n_estimators when None.
 
-    With a ``valid`` row mask, the number of rounds (up to that cap) is chosen
-    by early stopping on the masked rows with the objective's own metric, and
-    the booster is then refit on every row with that number of rounds.
+    With ``valid`` row masks, each mask's rows are held out in turn and early
+    stopping (the objective's own metric) finds the best number of rounds up
+    to that cap; the booster is refit on every row with the median of those
+    numbers, so one unrepresentative held-out region cannot decide it.
     """
     params = dict(params)
     # n_estimators is a LightGBM alias of num_boost_round that overrides it
@@ -580,11 +593,14 @@ def _boost(params: dict, X, y, w, n_boost: int | None, valid: np.ndarray | None 
     n_default = params.pop("n_estimators")
     rounds = n_default if n_boost is None else n_boost
     if valid is not None:
-        fit = lgb.Dataset(X[~valid], label=y[~valid], weight=w[~valid], free_raw_data=False)
-        held = lgb.Dataset(X[valid], label=y[valid], weight=w[valid], reference=fit, free_raw_data=False)
-        inner = lgb.train(params, fit, num_boost_round=rounds, valid_sets=[held],
-                          callbacks=[lgb.early_stopping(patience, verbose=False)])
-        rounds = inner.best_iteration or rounds
+        best = []
+        for mask in valid:
+            fit = lgb.Dataset(X[~mask], label=y[~mask], weight=w[~mask], free_raw_data=False)
+            held = lgb.Dataset(X[mask], label=y[mask], weight=w[mask], reference=fit, free_raw_data=False)
+            inner = lgb.train(params, fit, num_boost_round=rounds, valid_sets=[held],
+                              callbacks=[lgb.early_stopping(patience, verbose=False)])
+            best.append(inner.best_iteration or rounds)
+        rounds = int(np.median(best))
     return lgb.train(params, lgb.Dataset(X, label=y, weight=w, free_raw_data=False),
                      num_boost_round=rounds)
 
