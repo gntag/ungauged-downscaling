@@ -66,6 +66,8 @@ import pandas as pd
 
 from downscaling.cache import cerra_at, geo_at, load_delos_points, station_locations
 from downscaling.config import (
+    EARLY_STOPPING_PATIENCE,
+    FOLD_MANIFEST_PATH,
     MODEL_DIR,
     OUT_DIR,
     ELEVATION_OVERRIDES_PATH,
@@ -73,6 +75,7 @@ from downscaling.config import (
     YEAR_END,
     YEAR_START,
 )
+from downscaling.fold_manifest import load_fold_manifest
 from downscaling.oof import precip_donor_pairs, zone_features
 from downscaling.predict import predict_delos
 from downscaling.similarity import (
@@ -178,8 +181,15 @@ def main() -> None:
         zone_weights, station_memberships,
     )
     print(f"   {len(training_df)} training rows, {N_ZONES} zones")
+    early_stopping = EARLY_STOPPING_PATIENCE is not None
+    if early_stopping:
+        # Boosting rounds are chosen on whole held-out spatial folds of the frozen
+        # manifest, as in cross-validation; stations outside it always train.
+        manifest = load_fold_manifest(FOLD_MANIFEST_PATH)
+        fold_of = manifest[manifest["included"]].set_index("canonical_station_id")["spatial_fold"]
+        training_df["spatial_fold"] = training_df["station_id"].map(fold_of)
     t0 = time.time()
-    models = train_all(training_df, MODEL_DIR, vars=args.vars)
+    models = train_all(training_df, MODEL_DIR, vars=args.vars, early_stopping=early_stopping)
     print(f"   models trained: {len(models)} total ({time.time()-t0:.0f}s)")
 
     # ── 9. Predict at Delos ──────────────────────────────────────────────────

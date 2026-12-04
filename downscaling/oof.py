@@ -26,6 +26,7 @@ import pandas as pd
 
 from downscaling.bias_correct import blended_precip_eqm, fit_seasonal_precip_transfers
 from downscaling.config import (
+    EARLY_STOPPING_PATIENCE,
     PRECIP_EQM_BLEND,
     PRECIP_EQM_ENABLE,
     PRECIP_EQM_MIN_WET,
@@ -177,6 +178,7 @@ def run_grouped_cv(
     fast: bool = False,
     vars: list[str] | None = None,
     folds: list[int] | None = None,
+    early_stopping: bool | None = None,
 ) -> pd.DataFrame:
     """
     Grouped spatial-fold cross-validation: for each included spatial_fold k,
@@ -206,6 +208,10 @@ def run_grouped_cv(
     folds        : hold out only these folds, for a quicker development run;
                    each is still trained on every other included fold.
                    None = every fold.
+    early_stopping : choose boosting rounds on whole held-out training folds
+                   (train.train_all); None = on when config
+                   EARLY_STOPPING_PATIENCE is set. Needs at least two
+                   training folds.
 
     Returns
     -------
@@ -222,6 +228,9 @@ def run_grouped_cv(
             raise ValueError(f"folds {unknown} are not included folds of the manifest {all_folds}")
     run_folds = all_folds if folds is None else sorted(folds)
     var_spec = _vars_spec(vars)
+    if early_stopping is None:
+        early_stopping = EARLY_STOPPING_PATIENCE is not None
+    fold_of = included.set_index("canonical_station_id")["spatial_fold"]
 
     all_results = []
     for k in run_folds:
@@ -258,7 +267,9 @@ def run_grouped_cv(
             training_df = build_training_df(
                 train_stations, train_cerra, train_geo, zone_weights, train_memberships,
             )
-            models = train_all(training_df, fold_dir, vars=vars, fast=fast)
+            training_df["spatial_fold"] = training_df["station_id"].map(fold_of)
+            models = train_all(training_df, fold_dir, vars=vars, fast=fast,
+                               early_stopping=early_stopping)
             (fold_dir / _FOLD_TRAINED).write_text(f"{len(models)} boosters\n{_VARS_KEY}{var_spec}\n")
 
         test_feats = zone_features(test_geo, test_cerra)

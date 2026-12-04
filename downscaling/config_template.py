@@ -258,6 +258,28 @@ YEAR_END   = 2005
 # p10 / p50 / p90 span a calibrated uncertainty range around the median.
 QUANTILES = [0.1, 0.5, 0.9]
 
+# Residual learning (AGENTS.md §6): these variables are modelled as
+# obs − <CERRA baseline>, and the baseline is added back at prediction, so the
+# trees learn only the correction to CERRA instead of rebuilding CERRA itself.
+# Precipitation (the hurdle model) is not a residual.
+RESIDUAL_BASELINE: dict[str, str] = {
+    "tmean": "cerra_tmean",
+    "tmin":  "cerra_tmin",
+    "tmax":  "cerra_tmax",
+    "rh":    "cerra_rh",
+    "wind":  "cerra_wind",
+    "gust":  "cerra_gust",
+}
+
+# Spatially grouped early stopping: whole training folds (at least this
+# fraction of a variable's rows) are held out, the number of boosting rounds is
+# chosen on them (stop after EARLY_STOPPING_PATIENCE rounds without
+# improvement, never above the n_estimators cap), and the model is refit on
+# every training row with that number. None disables it.
+EARLY_STOPPING_PATIENCE: int | None = 50
+INNER_VALIDATION_FRACTION = 0.2
+
+
 # Mapping: pipeline variable name → CERRA predictor columns expected in the
 # feature matrix.  Entries are ordered by variable importance (primary feature
 # first).  Changing this alters which CERRA fields each LightGBM model sees.

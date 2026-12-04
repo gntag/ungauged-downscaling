@@ -81,12 +81,15 @@ import numpy as np
 import pandas as pd
 
 from downscaling.config import (
+    EARLY_STOPPING_PATIENCE,
     EXTRA_QUANTILES,
     EXTREME_SAMPLE_WEIGHT,
     GEO_FEATURES,
+    INNER_VALIDATION_FRACTION,
     MONTHLY_LAPSE_RATES,
     PRECIP_OCCURRENCE_MM,
     QUANTILES,
+    RESIDUAL_BASELINE,
     VARIABLE_CERRA_FEATURES,
     VARIABLE_GEO_FEATURES,
 )
@@ -180,7 +183,10 @@ def feature_stamp() -> str:
     from downscaling.cache import GEO_CACHE_VERSION
     features = {var: VARIABLE_CERRA_FEATURES[var] + VARIABLE_GEO_FEATURES.get(var, GEO_FEATURES)
                 for var in ALL_VARS}
-    digest = hashlib.sha1(json.dumps(features, sort_keys=True).encode()).hexdigest()[:8]
+    # A residual booster predicts obs − baseline, so the baselines are part of
+    # what its output means.
+    definition = {"features": features, "residual_baseline": RESIDUAL_BASELINE}
+    digest = hashlib.sha1(json.dumps(definition, sort_keys=True).encode()).hexdigest()[:8]
     return f"geo-v{GEO_CACHE_VERSION} derived-v{_DERIVED_FEATURES_VERSION} features-{digest}"
 
 
@@ -328,9 +334,13 @@ def train_all(
     model_dir: Path,
     vars: list[str] | None = None,
     fast: bool = False,
+    early_stopping: bool = False,
 ) -> dict[str, lgb.Booster]:
     """
     Train the LightGBM models for all (or a subset of) climate variables.
+
+    Variables in RESIDUAL_BASELINE learn obs − baseline (predict.predict_rows
+    adds the baseline back); rows without the baseline are dropped.
 
     ZONE_VARS get one model per quantile and zone, weighted by that zone's
     zone_weight_k column; precipitation, wind and gust get one pooled,
@@ -349,6 +359,10 @@ def train_all(
     model_dir   : directory where .txt files are written
     vars        : if not None, only train models for these variable names
     fast        : 20 boosting rounds per model, for tests and development
+    early_stopping : choose each booster's number of rounds on whole held-out
+                  training folds (inner_validation_folds, per variable), then
+                  refit on all rows with it; needs a ``spatial_fold`` column
+                  (NaN = a station outside the manifest, always trained on).
 
     Returns
     -------
@@ -364,6 +378,8 @@ def train_all(
                 f"features '{read_feature_stamp(model_dir) or 'unstamped (older code)'}', not "
                 f"'{feature_stamp()}': retrain all variables (no --vars) or use a new model_dir."
             )
+    if early_stopping and "spatial_fold" not in training_df.columns:
+        raise ValueError("early_stopping needs a spatial_fold column in training_df")
     models: dict[str, lgb.Booster] = {}
     n_boost = 20 if fast else None
 
@@ -386,26 +402,38 @@ def train_all(
                           "no model trained", stacklevel=2)
             continue
 
+        baseline = RESIDUAL_BASELINE.get(var)
+        if baseline is not None:
+            if baseline not in sub.columns:
+                raise ValueError(f"{var}: residual baseline column {baseline} is missing")
+            sub = sub.dropna(subset=[baseline])
+
         X = sub[available].values
         y = sub[target_col].values
+        if baseline is not None:
+            y = y - sub[baseline].values
+        valid = None
+        if early_stopping:
+            valid = sub["spatial_fold"].isin(
+                inner_validation_folds(sub["spatial_fold"], INNER_VALIDATION_FRACTION)).values
 
         if var in ZONE_VARS:
             for k in range(N_ZONES):
                 weight_col = f"zone_weight_{k}"
                 w = sub[weight_col].values if weight_col in sub.columns else np.ones(len(sub))
                 for q in QUANTILES:
-                    _save(_fit_quantile(X, y, w, q, n_boost), f"{var}_{quantile_tag(q)}_zone{k}",
+                    _save(_fit_quantile(X, y, w, q, n_boost, valid), f"{var}_{quantile_tag(q)}_zone{k}",
                           model_dir, models)
         else:
             w = np.ones(len(sub))
             if var == "precip":
-                _train_precip(X, y, w, model_dir, models, n_boost=n_boost)
+                _train_precip(X, y, w, model_dir, models, n_boost=n_boost, valid=valid)
             else:
                 for q in QUANTILES:
-                    _save(_fit_quantile(X, y, w, q, n_boost), f"{var}_{quantile_tag(q)}",
+                    _save(_fit_quantile(X, y, w, q, n_boost, valid), f"{var}_{quantile_tag(q)}",
                           model_dir, models)
                 if var in MEAN_VARS:
-                    _save(_boost({**_LGB_MEAN, "objective": "regression"}, X, y, w, n_boost),
+                    _save(_boost({**_LGB_MEAN, "objective": "regression"}, X, y, w, n_boost, valid),
                           f"{var}_mean", model_dir, models)
 
     (model_dir / FEATURE_STAMP_FILE).write_text(feature_stamp())
@@ -427,17 +455,52 @@ def _save(booster: lgb.Booster, name: str, model_dir: Path, models: dict) -> Non
     models[name] = booster
 
 
-def _boost(params: dict, X, y, w, n_boost: int | None) -> lgb.Booster:
-    """lgb.train for ``n_boost`` rounds, or the params' n_estimators when None."""
+def inner_validation_folds(folds: pd.Series, fraction: float, seed: int = 0) -> set:
+    """
+    The training folds held out to choose the number of boosting rounds:
+    whole folds in a seeded random order until they hold ``fraction`` of the
+    rows with a fold, always leaving at least one fold to fit on. Rows without
+    a fold (stations outside the manifest) are never held out.
+    """
+    counts = folds.dropna().value_counts().sort_index()
+    if len(counts) < 2:
+        raise ValueError(f"early stopping needs at least two training folds, found {len(counts)}")
+    order = np.random.default_rng(seed).permutation(counts.index.to_numpy())
+    chosen, held = set(), 0
+    for fold in order[:-1]:
+        chosen.add(fold)
+        held += counts[fold]
+        if held >= fraction * counts.sum():
+            break
+    return chosen
+
+
+def _boost(params: dict, X, y, w, n_boost: int | None, valid: np.ndarray | None = None,
+           patience: int | None = EARLY_STOPPING_PATIENCE) -> lgb.Booster:
+    """
+    lgb.train for ``n_boost`` rounds, or the params' n_estimators when None.
+
+    With a ``valid`` row mask, the number of rounds (up to that cap) is chosen
+    by early stopping on the masked rows with the objective's own metric, and
+    the booster is then refit on every row with that number of rounds.
+    """
     params = dict(params)
     # n_estimators is a LightGBM alias of num_boost_round that overrides it
     # inside lgb.train, so it must not reach the params.
     n_default = params.pop("n_estimators")
+    rounds = n_default if n_boost is None else n_boost
+    if valid is not None:
+        fit = lgb.Dataset(X[~valid], label=y[~valid], weight=w[~valid], free_raw_data=False)
+        held = lgb.Dataset(X[valid], label=y[valid], weight=w[valid], reference=fit, free_raw_data=False)
+        inner = lgb.train(params, fit, num_boost_round=rounds, valid_sets=[held],
+                          callbacks=[lgb.early_stopping(patience, verbose=False)])
+        rounds = inner.best_iteration or rounds
     return lgb.train(params, lgb.Dataset(X, label=y, weight=w, free_raw_data=False),
-                     num_boost_round=n_default if n_boost is None else n_boost)
+                     num_boost_round=rounds)
 
 
-def _train_precip(X, y, w, model_dir, models, n_boost: int | None = None) -> None:
+def _train_precip(X, y, w, model_dir, models, n_boost: int | None = None,
+                  valid: np.ndarray | None = None) -> None:
     """
     Train the precipitation model:
       1. Binary occurrence classifier  — P(prcp > PRECIP_OCCURRENCE_MM), all days
@@ -450,7 +513,7 @@ def _train_precip(X, y, w, model_dir, models, n_boost: int | None = None) -> Non
     """
     # ── 1. Occurrence classifier (wet / dry) ────────────────────────────
     occ_label = (y > PRECIP_OCCURRENCE_MM).astype(float)
-    _save(_boost({**_LGB_BASE, "objective": "binary"}, X, occ_label, w, n_boost),
+    _save(_boost({**_LGB_BASE, "objective": "binary"}, X, occ_label, w, n_boost, valid),
           "precip_occ", model_dir, models)
 
     wet = y > PRECIP_OCCURRENCE_MM
@@ -459,6 +522,7 @@ def _train_precip(X, y, w, model_dir, models, n_boost: int | None = None) -> Non
                       "occurrence model only, so precip_best cannot be formed", stacklevel=3)
         return
     X_wet, y_wet, w_wet = X[wet], y[wet], w[wet]
+    valid_wet = None if valid is None else valid[wet]
 
     # ── 2. Conditional quantile models ──────────────────────────────────
     # p90/p95/p99 get extreme-event upweighting (Q-SRDRN, arXiv 2605.12762).
@@ -467,18 +531,19 @@ def _train_precip(X, y, w, model_dir, models, n_boost: int | None = None) -> Non
 
     for q in QUANTILES:
         w_q = w_wet * w_extreme if q == 0.9 else w_wet
-        _save(_fit_quantile(X_wet, y_wet, w_q, q, n_boost), f"precip_{quantile_tag(q)}",
+        _save(_fit_quantile(X_wet, y_wet, w_q, q, n_boost, valid_wet), f"precip_{quantile_tag(q)}",
               model_dir, models)
 
     for q in EXTRA_QUANTILES:
-        _save(_fit_quantile(X_wet, y_wet, w_wet * w_extreme, q, n_boost),
+        _save(_fit_quantile(X_wet, y_wet, w_wet * w_extreme, q, n_boost, valid_wet),
               f"precip_{quantile_tag(q)}", model_dir, models)
 
     # ── 3. Conditional mean — Gamma GLM ─────────────────────────────────
-    _save(_boost({**_LGB_MEAN, "objective": "gamma"}, X_wet, y_wet, w_wet, n_boost),
+    _save(_boost({**_LGB_MEAN, "objective": "gamma"}, X_wet, y_wet, w_wet, n_boost, valid_wet),
           "precip_mean", model_dir, models)
 
 
-def _fit_quantile(X, y, w, q: float, n_boost: int | None = None) -> lgb.Booster:
+def _fit_quantile(X, y, w, q: float, n_boost: int | None = None,
+                  valid: np.ndarray | None = None) -> lgb.Booster:
     """Fit one LightGBM quantile-regression model at probability level q."""
-    return _boost({**_LGB_BASE, "objective": "quantile", "alpha": q}, X, y, w, n_boost)
+    return _boost({**_LGB_BASE, "objective": "quantile", "alpha": q}, X, y, w, n_boost, valid)

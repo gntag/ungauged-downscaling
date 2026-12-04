@@ -58,6 +58,7 @@ from downscaling.config import (
     PRECIP_EQM_STEP_DAYS,
     PRECIP_EQM_WINDOW_DAYS,
     PRECIP_OCCURRENCE_MM,
+    RESIDUAL_BASELINE,
     VARIABLE_CERRA_FEATURES,
     VARIABLE_GEO_FEATURES,
 )
@@ -192,6 +193,11 @@ def predict_rows(
     precip_occ_prob, precip_mean and precip_best (float32).
     """
     id_col = "station_id" if "station_id" in features.columns else "id"
+    lacking = sorted(f"{var} ({baseline})" for var, baseline in RESIDUAL_BASELINE.items()
+                     if baseline not in features.columns and any(n.startswith(f"{var}_") for n in models))
+    if lacking:
+        raise ValueError("residual models need their baseline column, which the prediction "
+                         f"rows lack: {', '.join(lacking)}")
     zone_w = _row_zone_weights(features[id_col], memberships)
 
     out: dict[str, np.ndarray] = {}
@@ -218,6 +224,7 @@ def predict_rows(
             if name in models:
                 out[_PRED_NAMES.get(name, name)] = models[name].predict(X).astype(np.float32)
 
+    _add_residual_baselines(out, features)
     preds = apply_constraints(pd.DataFrame(out, index=features.index))
     if "precip_occ_prob" in preds.columns and "precip_mean" in preds.columns:
         # The model-only hurdle amount; on its own it is variance-compressed,
@@ -225,6 +232,18 @@ def predict_rows(
         preds.insert(preds.columns.get_loc("precip_mean") + 1, "precip_best",
                      np.clip(preds["precip_occ_prob"] * preds["precip_mean"], 0, None))
     return preds
+
+
+def _add_residual_baselines(out: dict[str, np.ndarray], features: pd.DataFrame) -> None:
+    """Residual boosters (train.RESIDUAL_BASELINE) predict obs − baseline: add
+    each variable's baseline back to its quantile and mean columns, in place."""
+    for var, baseline in RESIDUAL_BASELINE.items():
+        cols = [c for c in [f"{var}_{t}" for t in QUANTILE_TAGS] + [f"{var}_mean"] if c in out]
+        if not cols:
+            continue
+        base = features[baseline].to_numpy(dtype=np.float32)
+        for c in cols:
+            out[c] = out[c] + base
 
 
 def apply_constraints(preds: pd.DataFrame) -> pd.DataFrame:

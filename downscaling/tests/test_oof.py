@@ -123,7 +123,7 @@ def test_run_grouped_cv_scores_every_station_exactly_once(tmp_path):
     oof = run_grouped_cv(
         stations=obs, cerra=cerra, geo=geo, fold_manifest=fold_manifest,
         delos_feats_for_zones=delos_feats, delos_memberships=delos_memberships,
-        model_name="lightgbm_expanded", model_dir=tmp_path, fast=True,
+        model_name="lightgbm_expanded", model_dir=tmp_path, fast=True, early_stopping=False,
     )
 
     assert set(oof["station_id"].unique()) == set(station_ids)
@@ -152,7 +152,7 @@ def test_run_grouped_cv_excludes_stations_not_included(tmp_path):
     oof = run_grouped_cv(
         stations=obs, cerra=cerra, geo=geo, fold_manifest=fold_manifest,
         delos_feats_for_zones=delos_feats, delos_memberships=delos_memberships,
-        model_name="lightgbm_expanded", model_dir=tmp_path, fast=True,
+        model_name="lightgbm_expanded", model_dir=tmp_path, fast=True, early_stopping=False,
     )
     assert "s3" not in set(oof["station_id"].unique())
 
@@ -191,7 +191,7 @@ def test_run_grouped_cv_emits_precip_best_eqm(tmp_path):
     oof = run_grouped_cv(
         stations=obs, cerra=cerra, geo=geo, fold_manifest=fold_manifest,
         delos_feats_for_zones=delos_feats, delos_memberships=delos_memberships,
-        model_name="m", model_dir=tmp_path, fast=True,
+        model_name="m", model_dir=tmp_path, fast=True, early_stopping=False,
     )
     assert "precip_best_eqm" in oof.columns
     assert oof["precip_best_eqm"].notna().any()
@@ -210,7 +210,7 @@ def _two_fold_run(tmp_path):
     return run_grouped_cv(
         stations=obs, cerra=cerra, geo=geo, fold_manifest=fold_manifest,
         delos_feats_for_zones=delos_feats, delos_memberships=delos_memberships,
-        model_name="m", model_dir=tmp_path, fast=True,
+        model_name="m", model_dir=tmp_path, fast=True, early_stopping=False,
     )
 
 
@@ -263,6 +263,13 @@ def test_run_grouped_cv_vars_trains_and_predicts_only_those_variables(tmp_path):
     assert {p.stem.split("_")[0] for p in (tmp_path / "fold_0").glob("*.txt")} == {"tmean", "rh"}
 
 
+def test_run_grouped_cv_early_stopping_needs_two_training_folds(tmp_path):
+    inputs = _three_fold_inputs()
+    inputs["fold_manifest"] = inputs["fold_manifest"].assign(spatial_fold=[0, 0, 0, 1, 1, 1])
+    with pytest.raises(ValueError, match="two training folds"):
+        run_grouped_cv(model_dir=tmp_path, folds=[0], vars=["tmean"], early_stopping=True, **inputs)
+
+
 def test_run_grouped_cv_refuses_a_checkpoint_trained_for_other_variables(tmp_path):
     inputs = _three_fold_inputs()
     run_grouped_cv(model_dir=tmp_path, folds=[0], vars=["tmean"], **inputs)
@@ -304,7 +311,7 @@ def test_run_grouped_cv_refuses_a_fold_without_rows(tmp_path):
         run_grouped_cv(
             stations=obs, cerra=cerra, geo=geo, fold_manifest=fold_manifest,
             delos_feats_for_zones=delos_feats, delos_memberships=delos_memberships,
-            model_name="m", model_dir=tmp_path, fast=True,
+            model_name="m", model_dir=tmp_path, fast=True, early_stopping=False,
         )
 
 
