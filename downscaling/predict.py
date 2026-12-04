@@ -66,6 +66,7 @@ from downscaling.similarity import N_ZONES
 from downscaling.train import (
     ALL_VARS,
     MEAN_VARS,
+    TARGET_TRANSFORM,
     PRECIP_EXTRA_TAGS,
     QUANTILE_TAGS,
     ZONE_VARS,
@@ -225,6 +226,10 @@ def predict_rows(
                 out[_PRED_NAMES.get(name, name)] = models[name].predict(X).astype(np.float32)
 
     _add_residual_baselines(out, features)
+    if {"tmean_p50", "dtr_p50", "skew_p50"} <= set(out):
+        # tmin / tmax from the mean, range and skew models: ordered by construction.
+        out["tmin_rec_p50"], out["tmax_rec_p50"] = reconstruct_extremes(
+            out["tmean_p50"], out["dtr_p50"], out["skew_p50"])
     preds = apply_constraints(pd.DataFrame(out, index=features.index))
     if "precip_occ_prob" in preds.columns and "precip_mean" in preds.columns:
         # The model-only hurdle amount; on its own it is variance-compressed,
@@ -241,9 +246,24 @@ def _add_residual_baselines(out: dict[str, np.ndarray], features: pd.DataFrame) 
         cols = [c for c in [f"{var}_{t}" for t in QUANTILE_TAGS] + [f"{var}_mean"] if c in out]
         if not cols:
             continue
-        base = features[baseline].to_numpy(dtype=np.float32)
+        forward, inverse = TARGET_TRANSFORM.get(var, (None, None))
+        base = features[baseline].to_numpy(dtype=np.float64)
         for c in cols:
-            out[c] = out[c] + base
+            if forward is None:
+                out[c] = (out[c] + base).astype(np.float32)
+            else:
+                out[c] = inverse(out[c] + forward(base)).astype(np.float32)
+
+
+def reconstruct_extremes(tmean, dtr, skew):
+    """
+    tmin and tmax from the daily mean, the diurnal range and the skew
+    (tmean − tmin) / range, inverting Lange's (2019) tasrange / tasskew:
+    tmin = tmean − skew·range, tmax = tmean + (1 − skew)·range. With range ≥ 0
+    and skew in [0, 1], tmin ≤ tmean ≤ tmax holds by construction.
+    """
+    tmean, dtr, skew = np.asarray(tmean), np.asarray(dtr), np.asarray(skew)
+    return tmean - skew * dtr, tmean + (1.0 - skew) * dtr
 
 
 def apply_constraints(preds: pd.DataFrame) -> pd.DataFrame:

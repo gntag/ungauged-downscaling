@@ -269,6 +269,10 @@ RESIDUAL_BASELINE: dict[str, str] = {
     "rh":    "cerra_rh",
     "wind":  "cerra_wind",
     "gust":  "cerra_gust",
+    # Diurnal range and the position of tmean in it (Lange 2019): residuals in
+    # log space (dtr) and logit space (skew), see train.TARGET_TRANSFORM.
+    "dtr":   "cerra_dtr",
+    "skew":  "cerra_skew",
 }
 
 # Spatially grouped early stopping: whole training folds (at least this
@@ -292,6 +296,12 @@ VARIABLE_CERRA_FEATURES = {
     "tmin":   ["cerra_tmin",  "cerra_tmean", "cerra_u10", "cerra_v10"],
     "tmax":   ["cerra_tmax",  "cerra_tmean", "cerra_u10", "cerra_v10"],
     "rh":     ["cerra_rh",    "cerra_tmean", "cerra_u10", "cerra_v10"],
+    # DTR and skew: CERRA's own range plus the controls on it the reanalysis
+    # carries (wind mixing, humidity and rain as cloud/moisture proxies).
+    "dtr":    ["cerra_dtr", "cerra_tmax", "cerra_tmin", "cerra_tmean", "cerra_wind",
+               "cerra_rh", "cerra_precip", "cerra_u10", "cerra_v10"],
+    "skew":   ["cerra_skew", "cerra_dtr", "cerra_tmean", "cerra_wind",
+               "cerra_rh", "cerra_precip", "cerra_u10", "cerra_v10"],
     # u10/v10 added: southerly flow (positive v10) strongly predicts extreme precip
     "precip": ["cerra_precip", "cerra_rh", "cerra_wind", "cerra_u10", "cerra_v10"],
     # u10/v10 added: Meltemi (negative v10) is the dominant Aegean wind regime
@@ -384,6 +394,8 @@ VARIABLE_GEO_FEATURES: dict[str, list[str]] = {
     "precip": _GEO_PRECIP,
     "wind":   _GEO_WIND,
     "gust":   _GEO_WIND,
+    "dtr":    GEO_FEATURES,
+    "skew":   GEO_FEATURES,
 }
 
 # ---------------------------------------------------------------------------

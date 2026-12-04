@@ -133,6 +133,11 @@ _LGB_MEAN = dict(
 )
 
 _MIN_ROWS = 1000   # minimum training rows to fit a model (per zone)
+# A tmean within 0.05 °C of the tmin/tmax midpoint (the archive's 0.1 °C
+# precision) on more than 90 % of a station's days: the station reports the
+# midpoint. 82 of 709 stations with all three values did in the 18 Oct archive.
+_MIDPOINT_TOL_C = 0.051
+_MIDPOINT_SHARE = 0.9
 
 # The variable sets every model consumer (predict, oof, LOOCV) reads from here.
 # Wind and gust also get an L2 mean model.
@@ -142,7 +147,10 @@ MEAN_VARS = {"wind", "gust"}
 # precip / wind / gust use a single model trained on all stations uniformly —
 # the spatial signal on a small island is too weak and noisy to benefit from
 # zone splitting, which only reduces effective sample size and adds variance.
-ZONE_VARS = {"tmean", "tmin", "tmax", "rh"}
+ZONE_VARS = {"tmean", "tmin", "tmax", "rh", "dtr", "skew"}
+# Trained at the median only: they define the tmin / tmax point estimate
+# (predict.reconstruct_extremes); the p10 / p90 spread stays with tmin / tmax.
+POINT_ONLY_VARS = {"dtr", "skew"}
 
 
 def quantile_tag(q: float) -> str:
@@ -162,8 +170,37 @@ _TARGET_COL = {
     "precip": "prcp_mm",
     "wind":   "wdsp_ms",
     "gust":   "gust_ms",
+    "dtr":    "dtr_c",
+    "skew":   "skew_frac",
 }
 ALL_VARS = list(_TARGET_COL)
+
+# The narrowest diurnal range taken at face value (°C); below it the log ratio
+# and the skew are dominated by rounding.
+MIN_DTR_C = 0.5
+_SKEW_CLIP = (0.02, 0.98)
+
+
+def _logit(x):
+    x = np.clip(x, *_SKEW_CLIP)
+    return np.log(x / (1.0 - x))
+
+
+def _expit(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def _log_dtr(x):
+    return np.log(np.maximum(x, MIN_DTR_C))
+
+
+# Residual variables whose correction is learnt in a transformed space:
+# var -> (forward, inverse). The model learns forward(obs) − forward(baseline)
+# and the prediction is inverse(output + forward(baseline)); identity otherwise.
+TARGET_TRANSFORM = {
+    "dtr":  (_log_dtr, np.exp),
+    "skew": (_logit, _expit),
+}
 
 # ---------------------------------------------------------------------------
 # Feature stamp: which feature definition a model directory's boosters use
@@ -253,6 +290,7 @@ def build_training_df(
     )
 
     add_derived_features(df)
+    add_target_columns(df)
 
     # --- Per-zone combined training weights --------------------------------
     # weight_k = zone_station_similarity_k × station_membership_k
@@ -323,6 +361,32 @@ def add_derived_features(df: pd.DataFrame) -> None:
         )
     else:
         df["wind_terrain_align"] = 0.0
+
+    # CERRA's own diurnal range and the position of its daily mean in it: the
+    # baselines of the dtr and skew models (floored / clipped as the targets are).
+    if {"cerra_tmin", "cerra_tmax", "cerra_tmean"} <= set(df.columns):
+        df["cerra_dtr"] = np.maximum(df["cerra_tmax"] - df["cerra_tmin"], MIN_DTR_C)
+        df["cerra_skew"] = ((df["cerra_tmean"] - df["cerra_tmin"]) / df["cerra_dtr"]).clip(*_SKEW_CLIP)
+
+
+def add_target_columns(df: pd.DataFrame) -> None:
+    """
+    Add the derived observation targets in place: dtr_c = tmax − tmin and
+    skew_frac = (tmean − tmin) / dtr_c, from the station's own three values of
+    the day (NaN where one is missing or the range is not positive).
+
+    A station that reports tmean as the tmin/tmax midpoint on more than
+    _MIDPOINT_SHARE of its days carries no skew information (its skew is 0.5 by
+    construction), so its skew_frac is NaN.
+    """
+    if not {"tmin_c", "tmax_c", "tmean_c"} <= set(df.columns):
+        return
+    dtr = df["tmax_c"] - df["tmin_c"]
+    df["dtr_c"] = dtr.where(dtr > 0)
+    skew = (df["tmean_c"] - df["tmin_c"]) / df["dtr_c"]
+    midpoint = (df["tmean_c"] - (df["tmin_c"] + df["tmax_c"]) / 2).abs() < _MIDPOINT_TOL_C
+    share = midpoint.astype(float).where(skew.notna()).groupby(df["station_id"]).transform("mean")
+    df["skew_frac"] = skew.where(share <= _MIDPOINT_SHARE)
 
 
 # ---------------------------------------------------------------------------
@@ -411,17 +475,19 @@ def train_all(
         X = sub[available].values
         y = sub[target_col].values
         if baseline is not None:
-            y = y - sub[baseline].values
+            forward = TARGET_TRANSFORM.get(var, (lambda v: v, None))[0]
+            y = forward(y) - forward(sub[baseline].values)
         valid = None
         if early_stopping:
             valid = sub["spatial_fold"].isin(
                 inner_validation_folds(sub["spatial_fold"], INNER_VALIDATION_FRACTION)).values
 
         if var in ZONE_VARS:
+            levels = [0.5] if var in POINT_ONLY_VARS else QUANTILES
             for k in range(N_ZONES):
                 weight_col = f"zone_weight_{k}"
                 w = sub[weight_col].values if weight_col in sub.columns else np.ones(len(sub))
-                for q in QUANTILES:
+                for q in levels:
                     _save(_fit_quantile(X, y, w, q, n_boost, valid), f"{var}_{quantile_tag(q)}_zone{k}",
                           model_dir, models)
         else:

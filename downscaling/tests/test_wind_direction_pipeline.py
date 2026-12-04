@@ -233,7 +233,7 @@ _EXTRACT_ALL_COLUMNS = {
 
 # CERRA-derived predictors computed from extract_all() columns by
 # train.add_derived_features (AGENTS.md §5).
-_DERIVED_CERRA_COLUMNS = {"gust_factor_cerra"}
+_DERIVED_CERRA_COLUMNS = {"gust_factor_cerra", "cerra_dtr", "cerra_skew"}
 
 
 def test_variable_cerra_features_only_extractable_columns():
