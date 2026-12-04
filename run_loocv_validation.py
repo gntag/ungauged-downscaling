@@ -662,6 +662,33 @@ def _column_or_nan(table: pd.DataFrame, col: str) -> np.ndarray:
     return table[col].to_numpy() if col in table.columns else np.full(len(table), np.nan)
 
 
+# The estimates every index and event is scored for: the LOOCV prediction and
+# the nearest-cell CERRA baseline, on the same matched days.
+_ESTIMATES = ("loocv", "cerra")
+
+
+def _station_metric_rows(sid: str, tables: dict, events: list) -> tuple[list[dict], list[dict]]:
+    """
+    One station's continuous (R²/RMSE/Bias) and contingency (POD/FAR/CSI)
+    rows from its _score_station output, one row per estimate in _ESTIMATES.
+    """
+    cont, ctg = [], []
+    for freq, (table, index_cols) in tables.items():
+        for idx_name, obs_c, pred_c, cerra_c in index_cols:
+            if obs_c not in table.columns:
+                continue
+            obs = table[obs_c].to_numpy()
+            for source, col in zip(_ESTIMATES, (pred_c, cerra_c)):
+                cont.append({"station_id": sid, "index": idx_name, "frequency": freq,
+                             "source": source,
+                             **_r2_rmse_bias(obs, _column_or_nan(table, col))})
+    for event, obs_ev, pred_ev, cerra_ev in events:
+        for source, ev in zip(_ESTIMATES, (pred_ev, cerra_ev)):
+            ctg.append({"station_id": sid, "event": event, "source": source,
+                        **_contingency_metrics(obs_ev, ev)})
+    return cont, ctg
+
+
 def _add_precip_eqm_to_dir(loocv_dir: Path) -> None:
     """
     Write precip_best_eqm, the production precipitation estimate (AGENTS.md
@@ -728,29 +755,23 @@ def phase3_metrics() -> None:
         sid = _station_id(fpath)
         print(f"   [{fi}/{n_files}] {sid} …", flush=True)
         tables, events = _score_station(fpath)
+        cont, ctg = _station_metric_rows(sid, tables, events)
+        cont_rows += cont
+        ctg_rows += ctg
 
         for freq, (table, index_cols) in tables.items():
             for idx_name, obs_c, pred_c, cerra_c in index_cols:
                 if obs_c not in table.columns:
                     continue
-                for source, col in (("loocv", pred_c), ("cerra", cerra_c)):
-                    cont_rows.append({
-                        "station_id": sid, "index": idx_name, "frequency": freq,
-                        "source": source,
-                        **_r2_rmse_bias(table[obs_c].to_numpy(), _column_or_nan(table, col)),
-                    })
+                for source, col in zip(_ESTIMATES, (pred_c, cerra_c)):
                     if col in table.columns:
                         mask = table[obs_c].notna() & table[col].notna()
                         obs_l, est_l = pooled_pairs.setdefault((freq, source, idx_name), ([], []))
                         obs_l.extend(table.loc[mask, obs_c].tolist())
                         est_l.extend(table.loc[mask, col].tolist())
 
-        for event, obs_ev, pred_ev, cerra_ev in events:
-            for source, ev in (("loocv", pred_ev), ("cerra", cerra_ev)):
-                ctg_rows.append({
-                    "station_id": sid, "event": event, "source": source,
-                    **_contingency_metrics(obs_ev, ev),
-                })
+        for event, obs_ev, *estimates in events:
+            for source, ev in zip(_ESTIMATES, estimates):
                 counts = pooled_counts.setdefault((source, event), np.zeros(3, dtype=int))
                 counts += _hit_counts(obs_ev, ev)
 
@@ -785,15 +806,17 @@ def phase3_metrics() -> None:
 
 def phase3_env_metrics() -> None:
     """
-    Compute R²/RMSE/Bias and POD/FAR/CSI for all environment LOOCV outputs.
+    Compute R²/RMSE/Bias and POD/FAR/CSI for all environment LOOCV outputs,
+    for the LOOCV prediction and the nearest-cell CERRA baseline on the same
+    matched days (column ``source``: loocv or cerra).
 
     Reads from env_loocv/{group_name}/loocv_*.parquet and writes two CSVs to
     env_metrics/:
-      metrics_env_continuous.csv   — columns: group, station_id, index, frequency, R2, RMSE, Bias, n
-      metrics_env_contingency.csv  — columns: group, station_id, event, POD, FAR, CSI, H, M, F, n_obs_events
+      metrics_env_continuous.csv   — group, station_id, index, frequency, source, R2, RMSE, Bias, n
+      metrics_env_contingency.csv  — group, station_id, event, source, POD, FAR, CSI, H, M, F, n_obs_events
 
-    A per-group summary table (median monthly R² for key indices) is printed
-    at the end so differences across environments are immediately visible.
+    A per-group summary table (median monthly R² for key indices, LOOCV and
+    CERRA) is printed at the end.
     """
     _ENV_METRICS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -819,20 +842,9 @@ def phase3_env_metrics() -> None:
         for fi, fpath in enumerate(loocv_files, 1):
             sid = _station_id(fpath)
             print(f"   [{fi}/{len(loocv_files)}] {sid} …", flush=True)
-            tables, events = _score_station(fpath)
-
-            # LOOCV only: the CERRA baseline is scored by phase3_metrics.
-            for freq, (table, index_cols) in tables.items():
-                for idx_name, obs_c, pred_c, _ in index_cols:
-                    if obs_c not in table.columns:
-                        continue
-                    m = _r2_rmse_bias(table[obs_c].to_numpy(), _column_or_nan(table, pred_c))
-                    cont_rows.append({"group": env_name, "station_id": sid,
-                                      "index": idx_name, "frequency": freq, **m})
-
-            for event, obs_ev, pred_ev, _ in events:
-                ctg_rows.append({"group": env_name, "station_id": sid, "event": event,
-                                 **_contingency_metrics(obs_ev, pred_ev)})
+            cont, ctg = _station_metric_rows(sid, *_score_station(fpath))
+            cont_rows += [{"group": env_name, **row} for row in cont]
+            ctg_rows += [{"group": env_name, **row} for row in ctg]
 
     if not cont_rows:
         print("   Phase 3 (env): no data found — run phase 2 (env) first")
@@ -852,12 +864,12 @@ def phase3_env_metrics() -> None:
     key_indices = ["tmean", "tmin", "tmax", "precip", "wind"]
     monthly = cont_df[(cont_df["frequency"] == "monthly") & (cont_df["index"].isin(key_indices))]
     if not monthly.empty:
-        pivot = (monthly.groupby(["group", "index"])["R2"]
+        pivot = (monthly.groupby(["group", "source", "index"])["R2"]
                  .median()
                  .unstack("index")
                  .reindex(columns=key_indices))
-        print("\n   Median monthly R² by environment group:")
-        print(pivot.to_string())
+        print("\n   Median monthly R² by environment group (LOOCV vs CERRA):")
+        print(pivot.to_string(float_format="%.3f"))
 
 
 # ===========================================================================

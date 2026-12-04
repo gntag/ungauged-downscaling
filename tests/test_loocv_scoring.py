@@ -184,3 +184,29 @@ def test_precip_eqm_blend_uses_the_cubic_cerra(loocv_dir):
         np.testing.assert_allclose(got["precip_best_eqm"], expected, rtol=1e-5, atol=1e-6)
         # the CERRA baseline column is left as the nearest cell
         np.testing.assert_array_equal(got["cerra_precip"], df["cerra_precip"])
+
+
+# ---------------------------------------------------------------------------
+# Environment-group metrics score the CERRA baseline beside the model
+# ---------------------------------------------------------------------------
+
+def test_env_metrics_score_the_cerra_baseline_on_the_same_rows(loocv_dir, tmp_path, monkeypatch):
+    directory, frames = loocv_dir                 # one group, "loocv", of three stations
+    monkeypatch.setattr(rl, "ENVIRONMENT_GROUPS", {directory.name: {"label": "Test group"}})
+    monkeypatch.setattr(rl, "_ENV_LOOCV_BASE", directory.parent)
+    monkeypatch.setattr(rl, "_ENV_METRICS_DIR", tmp_path / "env_metrics")
+
+    rl.phase3_env_metrics()
+
+    cont = pd.read_csv(tmp_path / "env_metrics" / "metrics_env_continuous.csv")
+    ctg = pd.read_csv(tmp_path / "env_metrics" / "metrics_env_contingency.csv")
+    assert set(cont["source"]) == set(ctg["source"]) == {"loocv", "cerra"}
+
+    # _station_frame: the model's tmean is obs + 0.5, CERRA's is obs.
+    tmean = cont[(cont["index"] == "tmean") & (cont["frequency"] == "annual")]
+    np.testing.assert_allclose(tmean.loc[tmean["source"] == "loocv", "Bias"], 0.5, atol=1e-4)
+    np.testing.assert_allclose(tmean.loc[tmean["source"] == "cerra", "Bias"], 0.0, atol=1e-4)
+    # each station and index is scored once per source, on the same periods
+    pairs = cont.groupby(["station_id", "index", "frequency"])
+    assert (pairs["source"].nunique() == 2).all()
+    assert (pairs["n"].nunique() == 1).all()
