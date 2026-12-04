@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -249,6 +251,25 @@ def test_run_grouped_cv_folds_scores_only_those_folds_but_trains_on_all_others(t
     assert (oof["spatial_fold"] == 1).all()
     assert trained_on == [{"s0", "s1", "s4", "s5"}]
     assert not (tmp_path / "fold_0").exists() and not (tmp_path / "fold_2").exists()
+
+
+def test_a_full_run_reuses_the_folds_a_subset_run_finished(tmp_path, monkeypatch):
+    inputs = _three_fold_inputs()
+    inputs["fold_manifest"] = inputs["fold_manifest"].assign(
+        spatial_fold=inputs["fold_manifest"]["spatial_fold"].astype(float))   # as the manifest stores it
+    run_grouped_cv(model_dir=tmp_path, folds=[1], **inputs)
+    import downscaling.oof as oof_mod
+    trained = []
+    real_train_all = oof_mod.train_all
+
+    def spy(training_df, model_dir, **kwargs):
+        trained.append(Path(model_dir).name)
+        return real_train_all(training_df, model_dir, **kwargs)
+
+    monkeypatch.setattr(oof_mod, "train_all", spy)
+    oof = run_grouped_cv(model_dir=tmp_path, **inputs)
+    assert sorted(trained) == ["fold_0.0", "fold_2.0"]
+    assert set(oof["spatial_fold"]) == {0.0, 1.0, 2.0}
 
 
 def test_run_grouped_cv_refuses_an_unknown_fold(tmp_path):

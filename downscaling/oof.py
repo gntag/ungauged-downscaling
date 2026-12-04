@@ -226,7 +226,9 @@ def run_grouped_cv(
         unknown = sorted(set(folds) - set(all_folds))
         if unknown:
             raise ValueError(f"folds {unknown} are not included folds of the manifest {all_folds}")
-    run_folds = all_folds if folds is None else sorted(folds)
+    # The manifest's own fold values (floats there), so a subset run names its
+    # checkpoint directories as a later full run will look for them.
+    run_folds = all_folds if folds is None else [f for f in all_folds if f in set(folds)]
     var_spec = _vars_spec(vars)
     if early_stopping is None:
         early_stopping = EARLY_STOPPING_PATIENCE is not None
