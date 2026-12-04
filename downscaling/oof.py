@@ -175,6 +175,8 @@ def run_grouped_cv(
     model_name: str,
     model_dir: Path,
     fast: bool = False,
+    vars: list[str] | None = None,
+    folds: list[int] | None = None,
 ) -> pd.DataFrame:
     """
     Grouped spatial-fold cross-validation: for each included spatial_fold k,
@@ -197,6 +199,13 @@ def run_grouped_cv(
                    fold with a saved oof.parquet is not redone; a fold marked
                    TRAINED reloads its boosters instead of retraining.
     fast         : passed through to train.train_all (reduced boosting rounds).
+    vars         : train and score only these variables (train.train_all's
+                   vars); None = all. Temperature extremes need tmean beside
+                   them for the production ordering constraint. A fold
+                   checkpointed for another variable set is refused.
+    folds        : hold out only these folds, for a quicker development run;
+                   each is still trained on every other included fold.
+                   None = every fold.
 
     Returns
     -------
@@ -206,16 +215,23 @@ def run_grouped_cv(
     that never saw its observations during training.
     """
     included = fold_manifest[fold_manifest["included"]]
-    folds = sorted(included["spatial_fold"].unique())
+    all_folds = sorted(included["spatial_fold"].unique())
+    if folds is not None:
+        unknown = sorted(set(folds) - set(all_folds))
+        if unknown:
+            raise ValueError(f"folds {unknown} are not included folds of the manifest {all_folds}")
+    run_folds = all_folds if folds is None else sorted(folds)
+    var_spec = _vars_spec(vars)
 
     all_results = []
-    for k in folds:
+    for k in run_folds:
         test_ids = set(included.loc[included["spatial_fold"] == k, "canonical_station_id"])
         train_ids = set(included["canonical_station_id"]) - test_ids
 
         fold_dir = Path(model_dir) / f"fold_{k}"
         if (fold_dir / _FOLD_OOF).exists() or (fold_dir / _FOLD_TRAINED).exists():
             check_feature_stamp(fold_dir, "move the old output directory aside and rerun")
+            _check_checkpoint_vars(fold_dir, k, var_spec)
         if (fold_dir / _FOLD_OOF).exists():
             all_results.append(pd.read_parquet(fold_dir / _FOLD_OOF))
             continue
@@ -242,8 +258,8 @@ def run_grouped_cv(
             training_df = build_training_df(
                 train_stations, train_cerra, train_geo, zone_weights, train_memberships,
             )
-            models = train_all(training_df, fold_dir, fast=fast)
-            (fold_dir / _FOLD_TRAINED).write_text(f"{len(models)} boosters\n")
+            models = train_all(training_df, fold_dir, vars=vars, fast=fast)
+            (fold_dir / _FOLD_TRAINED).write_text(f"{len(models)} boosters\n{_VARS_KEY}{var_spec}\n")
 
         test_feats = zone_features(test_geo, test_cerra)
         test_memberships = compute_zone_memberships(test_feats, northness_col="cerra_northness")
@@ -262,3 +278,22 @@ def run_grouped_cv(
     if not all_results:
         return pd.DataFrame()
     return pd.concat(all_results, ignore_index=True)
+
+
+_VARS_KEY = "vars: "
+
+
+def _vars_spec(vars: list[str] | None) -> str:
+    """The variable set a fold is trained for, as written in its TRAINED marker."""
+    return "all" if vars is None else ",".join(sorted(vars))
+
+
+def _check_checkpoint_vars(fold_dir: Path, k: int, var_spec: str) -> None:
+    """Refuse to resume a fold checkpointed for another variable set, which would
+    mix two runs' columns (a marker from before this record means all)."""
+    marker = fold_dir / _FOLD_TRAINED
+    lines = marker.read_text().splitlines() if marker.exists() else []
+    saved = next((ln[len(_VARS_KEY):] for ln in lines if ln.startswith(_VARS_KEY)), "all")
+    if saved != var_spec:
+        raise ValueError(f"fold {k} in {fold_dir} was trained for variables '{saved}', "
+                         f"not '{var_spec}': use another output directory")

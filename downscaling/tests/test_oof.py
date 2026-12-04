@@ -218,6 +218,59 @@ def _no_training(*args, **kwargs):
     raise AssertionError("a checkpointed fold was retrained")
 
 
+def _three_fold_inputs():
+    station_ids = [f"s{i}" for i in range(6)]
+    obs, cerra, geo = _make_station_set(station_ids, n_days=1500)
+    delos_feats, delos_memberships = _delos_zone_inputs()
+    fold_manifest = pd.DataFrame({
+        "canonical_station_id": station_ids,
+        "lat": [36.0, 37.0, 38.0, 39.0, 40.0, 41.0], "lon": [22.0, 23.0, 24.0, 25.0, 26.0, 27.0],
+        "elevation_m": [50.0, 55.0, 60.0, 65.0, 70.0, 75.0],
+        "spatial_fold": [0, 0, 1, 1, 2, 2], "included": [True] * 6, "exclusion_reason": [""] * 6,
+    })
+    return dict(stations=obs, cerra=cerra, geo=geo, fold_manifest=fold_manifest,
+                delos_feats_for_zones=delos_feats, delos_memberships=delos_memberships,
+                model_name="m", fast=True)
+
+
+def test_run_grouped_cv_folds_scores_only_those_folds_but_trains_on_all_others(tmp_path, monkeypatch):
+    import downscaling.oof as oof_mod
+    trained_on = []
+    real_train_all = oof_mod.train_all
+
+    def spy(training_df, model_dir, **kwargs):
+        trained_on.append(set(training_df["station_id"]))
+        return real_train_all(training_df, model_dir, **kwargs)
+
+    monkeypatch.setattr(oof_mod, "train_all", spy)
+    oof = run_grouped_cv(model_dir=tmp_path, folds=[1], **_three_fold_inputs())
+
+    assert set(oof["station_id"]) == {"s2", "s3"}
+    assert (oof["spatial_fold"] == 1).all()
+    assert trained_on == [{"s0", "s1", "s4", "s5"}]
+    assert not (tmp_path / "fold_0").exists() and not (tmp_path / "fold_2").exists()
+
+
+def test_run_grouped_cv_refuses_an_unknown_fold(tmp_path):
+    with pytest.raises(ValueError, match="7"):
+        run_grouped_cv(model_dir=tmp_path, folds=[1, 7], **_three_fold_inputs())
+
+
+def test_run_grouped_cv_vars_trains_and_predicts_only_those_variables(tmp_path):
+    oof = run_grouped_cv(model_dir=tmp_path, folds=[0], vars=["tmean", "rh"], **_three_fold_inputs())
+    assert {"tmean_p50", "rh_p50"} <= set(oof.columns)
+    assert not any(c.startswith(("precip_", "wind_", "gust_", "tmin_", "tmax_")) for c in oof.columns)
+    assert {p.stem.split("_")[0] for p in (tmp_path / "fold_0").glob("*.txt")} == {"tmean", "rh"}
+
+
+def test_run_grouped_cv_refuses_a_checkpoint_trained_for_other_variables(tmp_path):
+    inputs = _three_fold_inputs()
+    run_grouped_cv(model_dir=tmp_path, folds=[0], vars=["tmean"], **inputs)
+    (tmp_path / "fold_0" / "oof.parquet").unlink()      # interrupted after training
+    with pytest.raises(ValueError, match="fold 0.*tmean"):
+        run_grouped_cv(model_dir=tmp_path, folds=[0], vars=["rh"], **inputs)
+
+
 def test_run_grouped_cv_resumes_from_saved_fold_oof(tmp_path, monkeypatch):
     first = _two_fold_run(tmp_path)
     monkeypatch.setattr("downscaling.oof.train_all", _no_training)

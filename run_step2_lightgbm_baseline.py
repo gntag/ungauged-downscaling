@@ -22,11 +22,17 @@ Phases:
            including the production precip estimate precip_best_eqm.
   Phase 4  Compute the metric/guardrail table (downscaling.metrics) and
            write both the OOF archive and the report to
-           <STATION_ARCHIVE_DIR>/derived/step2_output/.
+           <STATION_ARCHIVE_DIR>/derived/step2_output/ (or --out-dir).
+
+Development runs (AGENTS.md §11.1) restrict the run with --vars and --folds and
+write to their own --out-dir; a fold checkpointed for another variable set is
+refused. Final scores always come from all folds.
 """
 from __future__ import annotations
 
+import argparse
 import time
+from pathlib import Path
 
 import pandas as pd
 
@@ -156,8 +162,24 @@ def _phase2_features(archive: pd.DataFrame, manifest: pd.DataFrame):
     return stations, cerra, geo, delos_feats_for_zones, delos_memberships
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Step 2A grouped spatial-fold CV (AGENTS.md section 11.1).")
+    parser.add_argument("--out-dir", type=Path, default=_OUT_DIR,
+                        help=f"output directory on a data drive (default {_OUT_DIR})")
+    parser.add_argument("--model-name", default="lightgbm_expanded",
+                        help="label of this candidate; names the output files")
+    parser.add_argument("--vars", nargs="+", default=None,
+                        help="train and score only these variables (default: all)")
+    parser.add_argument("--folds", nargs="+", type=int, default=None,
+                        help="hold out only these spatial folds (default: all)")
+    parser.add_argument("--fast", action="store_true", help="20 boosting rounds: dry runs only")
+    return parser.parse_args()
+
+
 def main() -> None:
-    _OUT_DIR.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    out_dir, name = args.out_dir, args.model_name
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     archive, manifest = _phase1_fold_manifest()
     stations, cerra, geo, delos_feats_for_zones, delos_memberships = _phase2_features(archive, manifest)
@@ -167,15 +189,16 @@ def main() -> None:
     oof = run_grouped_cv(
         stations=stations, cerra=cerra, geo=geo, fold_manifest=manifest,
         delos_feats_for_zones=delos_feats_for_zones, delos_memberships=delos_memberships,
-        model_name="lightgbm_expanded", model_dir=_OUT_DIR / "fold_models", fast=False,
+        model_name=name, model_dir=out_dir / "fold_models", fast=args.fast,
+        vars=args.vars, folds=args.folds,
     )
-    oof_path = _OUT_DIR / "oof_lightgbm_expanded.parquet"
+    oof_path = out_dir / f"oof_{name}.parquet"
     oof.to_parquet(oof_path)
     print(f"   -> {len(oof):,} OOF rows  ({time.time() - t0:.0f}s)  saved to {oof_path}")
 
     print("\nPhase 4: metrics and guardrails …")
     table = compute_metric_table(oof, _VARIABLE_SPEC)
-    table_path = _OUT_DIR / "metric_table_lightgbm_expanded.csv"
+    table_path = out_dir / f"metric_table_{name}.csv"
     table.to_csv(table_path, index=False)
 
     guardrail_rows = []
@@ -186,7 +209,7 @@ def main() -> None:
         g = compute_guardrails(oof, "precip" if var.startswith("precip") else var, obs_col, pred_col)
         for name, value in g.items():
             guardrail_rows.append({"variable": var, "guardrail": name, "value": value})
-    guardrail_path = _OUT_DIR / "guardrails_lightgbm_expanded.csv"
+    guardrail_path = out_dir / f"guardrails_{name}.csv"
     pd.DataFrame(guardrail_rows).to_csv(guardrail_path, index=False)
 
     print(f"   -> metric table: {table_path}")
