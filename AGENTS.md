@@ -12,7 +12,7 @@ relies on, what has been measured so far, and what is still open.
   authoritative for anything inside the archive (identity, QC, consolidation,
   homogeneity): <https://github.com/gntag/station-archive>.
 
-Last full update: **28 November 2026**.
+Last full update: **7 December 2026**.
 
 ---
 
@@ -23,13 +23,14 @@ Last full update: **28 November 2026**.
 | Target | Delos, a ~5 km² uninhabited archaeological island in the Cyclades (lat ≈ 37.38–37.41, lon ≈ 25.26–25.28). No meteorological station. |
 | Output grid | 516 points on a regular 3-arc-second lattice (0.000833°, ≈ 74 m E–W × 93 m N–S) |
 | Variables | daily tmean, tmin, tmax (°C), relative humidity (%), precipitation (mm), mean wind (m/s), gust (m/s) |
-| Historical reference | 1985–2005, from LightGBM models trained on regional station observations with CERRA reanalysis predictors and static geography |
-| Training truth | ~1,200 regional stations (ECA&D, GHCN-Daily, GSOD) consolidated by the companion `station-archive` package |
+| Historical reference | 1985–2005, from LightGBM models that learn the correction to CERRA reanalysis at regional stations, from CERRA predictors and static geography |
+| Training truth | ~1,200 regional stations (ECA&D, GHCN-Daily, GSOD, and RH derived from GSOD dew point) consolidated by the companion `station-archive` package |
+| Precipitation products | a daily point series (the median of a calibrated predictive distribution) and 50 daily realisations that carry the wet-day frequency, totals and extremes (§7) |
 | Projections | 7 CORDEX EUR-11 GCM–RCM pairs, historical / RCP4.5 / RCP8.5 to 2100, bias-adjusted with EQM against the reference |
 | Impacts (beta) | carbonate-stone recession, freeze-thaw cycles and salt-crystallization cycles for the marble monuments |
 | Evaluation | grouped spatial-fold cross-validation (15 geographic folds), out-of-fold only, scored against raw CERRA |
-| Current state | reference regenerated 17 Oct 2026 and Step 2A re-scored 18 Oct 2026; the code fixes of 28 Nov 2026 (§17) change every result, and the re-runs are pending (§15) |
-| Headline result (pre-fix) | LightGBM beats raw CERRA for temperature (MAE −3 to −13 %, bias removed); the production precipitation blend has better correlation and extremes than CERRA but only ties it on MAE; wind, gust and RH do not beat CERRA |
+| Current state | production model chosen on 7 Dec 2026 from the 15-fold comparison (§12.1) and the reference regenerated with it (§12.3); the CORDEX bias correction and the damage indices were not re-run and still rest on the June 2026 reference (§15) |
+| Headline result | out of fold, at all 1,168 stations: the model beats raw CERRA for tmean, tmin, tmax, the diurnal range, RH, wind and precipitation (point product −0.28 mm/day MAE), and is on par for gust; at the low coastal Aegean stations most like Delos it is better or on par for every variable |
 
 ---
 
@@ -113,13 +114,14 @@ The root holds the entry points that build and evaluate the reference. The root
 | `cerra_extract.py` | CERRA → arbitrary points: 4×4 patch, Delaunay + CloughTocher2D cubic interpolation, land-sea-mask-aware "island patching", daily aggregation, u10/v10 from speed + direction. The static terrain (`cerra_elev_m`, aspect) comes from the same cells as the predictors; sea cells carry no aspect. A missing year, month, file, land-sea mask or orography raises, and so do overlapping files. | `extract_all(cerra_dir, locs[id,lat,lon], y0, y1, nearest_cell=False)`, `extract_cerra_static` |
 | `geo_features.py` | Static predictors from the S2Coast shoreline and a DEM, and the one aspect convention (§8). | `compute_geo_features(locs[id,lat,lon,elevation_m])`, `aspect_components` |
 | `similarity.py` | Soft zone memberships and per-zone donor similarity weights. | `compute_zone_memberships`, `compute_zone_similarity` (`compute_similarity` is legacy, tests only) |
-| `train.py` | The single definition of the derived features, the variable sets, LightGBM training, and the feature stamp written beside every model set. | `add_derived_features`, `build_training_df`, `train_all`, `ALL_VARS`, `feature_stamp` |
-| `predict.py` | Zone-ensemble prediction with the physical constraints, shared by production and cross-validation; precipitation QM blend; Zarr writer. Refuses models whose feature stamp differs from the current features. | `predict_rows`, `apply_constraints`, `load_models`, `predict_delos` |
+| `train.py` | The single definition of the derived features, the variable sets and targets (incl. the diurnal range and skew), residual learning over CERRA, spatially grouped early stopping, LightGBM training, and the feature stamp written beside every model set. | `add_derived_features`, `build_training_df`, `train_all`, `inner_validation_splits`, `ALL_VARS`, `RESIDUAL_BASELINE`, `feature_stamp` |
+| `predict.py` | Zone-ensemble prediction with the residual baselines added back, tmin/tmax rebuilt from mean, range and skew, and the physical constraints, shared by production and cross-validation; the precipitation point product and realisations; the former QM blend; Zarr writers. Refuses models whose feature stamp differs from the current features. | `predict_rows`, `reconstruct_extremes`, `apply_constraints`, `load_models`, `predict_delos` |
+| `precip_distribution.py` | The predictive distribution of daily precipitation (dry mass, wet-day quantiles, GPD tail), its out-of-fold calibration (isotonic occurrence map, wet-level map, AR(1) φ), the point product (median), realisations, CRPS and PIT (§7). | `fit_calibration`, `point`, `realisations`, `crps`, `pit`, `calibration_to_dict` |
 | `bias_correct.py` | EQM library: single-point and vectorised grid fit/apply, day-of-year windows, 360→365-day mapping, the complete-year filter, seasonal precipitation QM, the blended precipitation estimator. | `fit_eqm`, `apply_eqm`, `fit_eqm_grid`, `apply_eqm_grid`, `complete_years`, `seasonal_precip_eqm`, `fit_seasonal_precip_transfers`, `blended_precip_eqm` |
 | `maps.py` | Map figures: S2Coast coastline (Natural Earth fallback), grid reconstruction, shared style. | `coastline_segments`, `values_to_grid`, `edges_from_centers`, `apply_map_style` |
 | `fold_manifest.py` | Frozen fold assignment: KMeans on cos(lat)-scaled coordinates, union-find pinning of duplicate-risk pairs. | `build_fold_manifest`, `load_fold_manifest` |
 | `fold_sizing.py` | The measurement behind `N_SPATIAL_FOLDS`: decorrelation distance against held-out separation. | `python -m downscaling.fold_sizing` |
-| `oof.py` | Grouped spatial-fold CV runner writing the common out-of-fold (OOF) schema, with per-fold checkpoint/resume. Predicts through `predict.predict_rows`, so it scores the production estimator; resumes only checkpoints with the current feature stamp. | `run_grouped_cv`, `predict_oof`, `add_precip_eqm`, `precip_donor_pairs`, `monthly_climatology`, `zone_features` |
+| `oof.py` | Grouped spatial-fold CV runner writing the common out-of-fold (OOF) schema, with per-fold checkpoint/resume and `--folds`/`--vars` subset runs. Predicts through `predict.predict_rows`, so it scores the production estimator; resumes only checkpoints with the current feature stamp. Fits the precipitation calibration on OOF rows (nested by fold in CV). | `run_grouped_cv`, `predict_oof`, `add_precip_point`, `fit_precip_calibration`, `add_precip_eqm`, `precip_donor_pairs`, `zone_features` |
 | `metrics.py` | Station- and region-weighted core metrics, per-variable guardrails, paired station-block bootstrap CIs. | `compute_metric_table`, `compute_guardrails`, `paired_bootstrap_ci` |
 | `validation_config.py` | Thresholds and environment groups for the legacy LOOCV script. | — |
 | `plt_config.py` | Figure output paths and styles for the projection and sea-level figures (input paths live in `config.py`). **Gitignored**; from `plt_config_template.py`. | — |
@@ -131,7 +133,8 @@ The root holds the entry points that build and evaluate the reference. The root
 |---|---|
 | `run_pipeline_cerra_downscaling.py` | Train on all stations and predict the Delos reference (9 steps, see §3). |
 | `post_processing_cerra_downscaling.py` | Quantile Zarr → daily best-estimate Zarr + PNG maps. |
-| `run_step2_lightgbm_baseline.py` | Step 2A benchmark: fold manifest, grouped spatial CV, metric and guardrail tables. |
+| `run_step2_lightgbm_baseline.py` | Step 2 benchmark of a model specification: fold manifest, grouped spatial CV (`--folds`, `--vars`, `--out-dir`, `--model-name`), `precip_point`, metric and guardrail tables. |
+| `run_step2_compare.py` | A candidate's OOF against raw CERRA and a baseline's OOF: station-mean MAE and bias, paired station-block bootstrap 90 % CIs, for all stations, the low coastal Aegean stations and those within 150 km of Delos (§11.4). |
 | `run_loocv_validation.py` | Legacy per-station and environment-group LOOCV (§11.3). |
 | `projections/cordex_extract.py` | CORDEX → Delos points (server). Reuses the CERRA patch code; RH from huss + psl (Magnus) for models without `hurs`; keeps the source calendar. |
 | `projections/cordex_bias_correct.py` | EQM of CORDEX against the daily reference (server). |
@@ -171,12 +174,15 @@ HISTORICAL REFERENCE  (run_pipeline_cerra_downscaling.py)
   4-5 cache.geo_at + extract_cerra_static        geography + CERRA terrain
   6 similarity.compute_zone_memberships          stations and Delos
   7 similarity.compute_zone_similarity           per-zone donor weights
-  8 train.build_training_df → train.train_all    63 boosters → downscaling/models/
-  9 predict.predict_delos                        → output/delos_downscaled.zarr
+  0 oof.fit_precip_calibration                   on PRECIP_CALIBRATION_OOF → models/precip_calibration.json
+  8 train.build_training_df → train.train_all    71 boosters → downscaling/models/
+  9 predict.predict_delos                        → output/delos_downscaled.zarr (incl. precip_point)
+                                                 + DELOS_PRECIP_REALISATIONS_PATH (50 members)
   post_processing_cerra_downscaling.py --both    → output/delos_downscaled_daily.zarr + maps
 
 EVALUATION
-  run_step2_lightgbm_baseline.py   fold manifest → grouped CV → OOF parquet + metrics
+  run_step2_lightgbm_baseline.py   fold manifest → grouped CV → precip_point → OOF parquet + metrics
+  run_step2_compare.py             candidate OOF vs CERRA and a baseline OOF, paired CIs
   run_loocv_validation.py          legacy LOOCV (R²/RMSE/bias, POD/FAR/CSI)
 
 PROJECTIONS  (server; python -m projections.<script>)
@@ -206,8 +212,13 @@ machine paths. Knobs that change results:
 | `EXTREME_SAMPLE_WEIGHT` | 6.0 | Weight on wet days above the wet-day P95 for precipitation p90/p95/p99. |
 | `MONTHLY_LAPSE_RATES` | −4.5 … −6.5 K/km | For `lapse_correction_c`. |
 | `ZONE_DEFINITIONS`, `ZONE_COAST_MAX_KM` = 1.0 (log1p-km), `ZONE_ELEV_MAX_M` = 110 | 4 zones | N-Coastal, S-Coastal, Ridge, Transitional. |
-| `PRECIP_OCCURRENCE_MM` | 0.1 | The one wet-day threshold: occurrence model, EQM wet-day correction (reference and CORDEX), wet-day guardrail, freeze-thaw gate. |
-| `PRECIP_EQM_*` | enabled, ±45 d window, 30 d step (13 centres), min 30 wet donors, blend 0.6 | The final precipitation estimate (§7). |
+| `RESIDUAL_BASELINE` | tmean, tmin, tmax, rh, wind, gust, dtr, skew → their CERRA columns | Variables learnt as a correction to CERRA (§6). Precipitation is not a residual. |
+| `EARLY_STOPPING_PATIENCE`, `INNER_VALIDATION_FRACTION`, `INNER_VALIDATION_SPLITS` | 50, 0.2, 3 | Spatially grouped early stopping of the residual models (§6); `None` disables it. |
+| `RH_FROM_DEWPOINT` | True | Train RH also on the archive's `hurs_dewpoint` rows, flagged `rh_definition = 1` (§6). |
+| `PRECIP_OCCURRENCE_MM` | 0.1 | The one wet-day threshold: occurrence model, distribution and realisations, EQM wet-day correction (reference and CORDEX), wet-day guardrail, freeze-thaw gate. |
+| `PRECIP_CALIBRATION_OOF` | the `oof_<name>.parquet` of the chosen Step 2 run (`combined_es3_5277c23`) | Out-of-fold rows the precipitation calibration is fitted on (§7). Must come from the production model specification. |
+| `DELOS_PRECIP_REALISATIONS_PATH`, `PRECIP_N_REALISATIONS` | a data-drive path, 50 | The precipitation realisations store (§7); ~0.8 GB. |
+| `PRECIP_EQM_*` | enabled, ±45 d window, 30 d step (13 centres), min 30 wet donors, blend 0.6 | The former production blend `precip_best_eqm`, still written and scored as a comparison (§7). |
 | `STATION_ARCHIVE_DIR`, `ELEVATION_OVERRIDES_PATH`, `FOLD_MANIFEST_PATH` | under the archive root | The archive is authoritative for overrides. |
 | `CACHE_DIR` | a large drive | Shared CERRA/geo caches (several GB). |
 | `VALIDATION_DIR` | a large drive | Legacy LOOCV outputs. |
@@ -219,7 +230,10 @@ machine paths. Knobs that change results:
 **Author's deployment** (useful when working on that machine): code on `G:\Dilos`
 (the drive is nearly full, so never write large outputs there), caches in
 `E:\Dilos\cache`, run logs and backups in `E:\Dilos\runs` and `E:\Dilos\backup_*`,
-station archive at `E:\station_archive`. The CORDEX branch runs on a separate
+station archive at `E:\station_archive`. The local `config.py` points `OUT_DIR`
+and `MODEL_DIR` at the production of 7 Dec 2026,
+`E:\Dilos\production_2026-12-07\{output,models}`; the realisations are in
+`E:\Dilos\output`. The CORDEX branch runs on a separate
 Linux server whose raw CORDEX archive is read-only; never write into it.
 
 ---
@@ -234,7 +248,9 @@ filtered to the columns present.
 |---|---|---|
 | tmean | cerra_tmean, cerra_wind, u10, v10 | full `GEO_FEATURES` |
 | tmin / tmax | cerra_tmin / cerra_tmax, cerra_tmean, u10, v10 | full `GEO_FEATURES` |
-| rh | cerra_rh, cerra_tmean, u10, v10 | full `GEO_FEATURES` |
+| dtr (diurnal range) | cerra_dtr, cerra_tmax, cerra_tmin, cerra_tmean, cerra_wind, cerra_rh, cerra_precip, u10, v10 | full `GEO_FEATURES` |
+| skew (position of tmean in the range) | cerra_skew, cerra_dtr, cerra_tmean, cerra_wind, cerra_rh, cerra_precip, u10, v10 | full `GEO_FEATURES` |
+| rh | cerra_rh, cerra_tmean, u10, v10 | full `GEO_FEATURES` + `rh_definition` |
 | precip | cerra_precip, cerra_rh, cerra_wind, u10, v10 | `_GEO_PRECIP` |
 | wind | cerra_wind, cerra_tmean, u10, v10 | `_GEO_WIND` |
 | gust | cerra_gust, cerra_wind, u10, v10, gust_factor_cerra | `_GEO_WIND` |
@@ -255,7 +271,16 @@ filtered to the columns present.
   - `delta_elev_m = elevation_m − cerra_elev_m`;
   - `lapse_correction_c = delta_elev_m × lapse[month] / 1000`;
   - `gust_factor_cerra = clip(gust / wind, 1, 10)`;
-  - `wind_terrain_align = u10·dem_eastness + v10·dem_northness`.
+  - `wind_terrain_align = u10·dem_eastness + v10·dem_northness`;
+  - `cerra_dtr = max(cerra_tmax − cerra_tmin, 0.5 °C)` and
+    `cerra_skew = clip((cerra_tmean − cerra_tmin) / cerra_dtr, 0.02, 0.98)`;
+  - `rh_definition`: 0 for ECA&D daily-mean RH (and always 0 at Delos), 1 for
+    RH computed from GSOD's daily mean temperature and dew point.
+- **Derived targets** (`train.add_target_columns`, from the station's own three
+  values): `dtr_c = tmax − tmin` (where > 0) and
+  `skew_frac = (tmean − tmin) / dtr_c`. A station that reports tmean as the
+  tmin/tmax midpoint on more than 90 % of its days (82 of 709 stations in the
+  18 Oct archive) carries no skew information and gets no skew target.
 - DEM features exist only inside the Delos DEM extent. Every station falls back
   to neutral values (0; svf = 1), so treat DEM features as weakly identified.
   `wind_terrain_align` is therefore 0 at every station.
@@ -272,7 +297,36 @@ filtered to the columns present.
 
 ## 6. Models
 
-- **Temperature and RH: a 4-zone ensemble.**
+- **Residual learning (since 4 Dec 2026).** Every variable in
+  `RESIDUAL_BASELINE` (tmean, tmin, tmax, rh, wind, gust, dtr, skew) learns
+  `obs − CERRA`, and `predict.predict_rows` adds the CERRA value back before
+  the constraints. The diurnal range is learnt in log space and the skew in
+  logit space (`train.TARGET_TRANSFORM`). The trees model only the correction,
+  so they no longer rebuild CERRA's own day-to-day variability, which had
+  compressed it (RH variance ratio 0.85, gust 0.64 against CERRA's 0.93 and
+  0.96). A prediction far outside the training range follows CERRA.
+- **Spatially grouped early stopping** of the residual models. Up to three
+  disjoint sets of whole training folds (each ≥ 20 % of a variable's rows,
+  `train.inner_validation_splits`) are held out in turn; each fit stops after
+  50 rounds without improvement; the median of the three best rounds is used
+  to refit on all training rows. A correction that does not generalise across
+  regions shrinks towards CERRA. Precipitation is never early-stopped: a
+  single held-out region had cut its boosters to 7–41 trees and raised its
+  error by 0.4 mm/day on a development fold. Production uses the frozen fold
+  manifest the same way.
+- **tmin and tmax from the diurnal range (Lange 2019).** Two more zone models
+  predict the range `dtr` and the skew `s = (tmean − tmin) / dtr` (p50 only).
+  The production extremes are rebuilt as `tmin_rec = tmean − s·dtr` and
+  `tmax_rec = tmean + (1 − s)·dtr`, so tmin ≤ tmean ≤ tmax holds by
+  construction. The direct tmin/tmax quantile models remain for their p10/p90
+  spread.
+- **RH also from dew point.** With `RH_FROM_DEWPOINT`, RH trains on the
+  archive's `hurs_dewpoint` rows too (RH of GSOD's daily mean temperature and
+  dew point; 109 stations without ECA&D RH, 20 of them low coastal Aegean,
+  against 5 before). They are separate rows flagged `rh_definition = 1`; the
+  model learns the definition offset, and Delos is predicted with
+  `rh_definition = 0`. No observation is adjusted (§9, invariant 1).
+- **Temperature, RH, range and skew: a 4-zone ensemble.**
   - For zone *k*, each station's sample weight = `similarity_k × membership_k`,
     normalised to mean 1.
   - `similarity_k` is a product of Gaussian kernels (IQR bandwidth) on elevation,
@@ -290,7 +344,9 @@ filtered to the columns present.
   - Wind and gust: `{var}_p10/p50/p90` plus `{var}_mean` (L2 loss, larger trees).
   - Precipitation: `precip_occ` (P(> 0.1 mm)), wet-day `precip_p10…p99` and
     `precip_mean` (Gamma objective).
-- 63 boosters in total.
+- 71 boosters in total: 4 zones × 3 quantiles for tmean, tmin, tmax and RH (48),
+  4 zones × p50 for dtr and skew (8), 7 for precipitation, 4 each for wind and
+  gust.
 - Hyperparameters: `_LGB_BASE` (learning rate 0.05, 63 leaves, 500 rounds) and
   `_LGB_MEAN` (127 leaves, 800 rounds).
   - Training is deterministic (`deterministic=True`, `force_row_wise=True`,
@@ -313,35 +369,77 @@ filtered to the columns present.
 - Post-prediction constraints (`predict.apply_constraints`, applied in production
   and in cross-validation alike):
   - RH clipped to [0, 100], wind and gust ≥ 0;
-  - tmin and tmax clamped to tmean per quantile (tmin ≤ tmean ≤ tmax);
+  - tmin and tmax clamped to tmean per quantile (tmin ≤ tmean ≤ tmax; the
+    rebuilt `tmin_rec_p50`/`tmax_rec_p50` need no clamp);
   - p10 ≤ p50 ≤ p90, by sorting.
+- **Production daily estimates** (`post_processing_cerra_downscaling.py`, chosen
+  on 7 Dec 2026 from §12.1): `tmean_p50`, `tmin_rec_p50`, `tmax_rec_p50`,
+  `rh_p50`, `wind_p50`, `gust_p50` and `precip_point`. The p50 is what daily
+  absolute error rewards; the former wind and gust choice, the L2 mean, scored
+  worse.
 
 ---
 
-## 7. Precipitation: the final estimate
+## 7. Precipitation: the point product and the realisations
 
-The Gamma conditional mean is variance-compressed: it predicts roughly 5–12 mm on
-almost every wet day, which collapses annual totals to ~55–65 % and loses the
-extremes. The production field is therefore a blend:
+Since 7 Dec 2026 precipitation is delivered as two products drawn from one
+predictive distribution (`precip_distribution.py`). The hurdle models already
+define it for every point-day:
 
 ```text
-precip_best      = occ_prob × precip_mean                     (hurdle model)
+P(Y = 0)     = 1 − p                        p = precip_occ_prob, recalibrated
+Y | wet      Q_wet(τ): linear from 0.1 mm through the wet-day quantile models
+             p10 … p99 (made non-decreasing), generalized Pareto tail above p99
+             with σ = scale · q95 and one (ξ, scale) for all rows
+```
+
+- **Calibration** (`fit_calibration`, fitted on out-of-fold rows only):
+  - an isotonic map of the occurrence probability onto observed wet frequency;
+  - the GPD tail, on observed excesses over each row's p99, normalised by its q95;
+  - a wet-level map: the training wet-day quantile models are not calibrated
+    quantiles (p90–p99 upweight extreme days), so the corrected Q_wet(τ) reads
+    the raw quantile function at H⁻¹(τ), H the distribution of the raw wet PIT;
+  - φ, the lag-1 correlation of a Gaussian AR(1) copula, chosen so that
+    consecutive wet days occur as often as observed.
+  Production fits it on `PRECIP_CALIBRATION_OOF` (the 15-fold OOF of the chosen
+  model specification) and records it in `models/precip_calibration.json`; the
+  7 Dec fit gives ξ = 0.49, scale = 0.50, φ = 0.51 (the 15 per-fold fits span
+  ξ 0.45–0.56, φ 0.49–0.53). In cross-validation (`oof.add_precip_point`) each
+  fold is scored with a calibration fitted on the other folds only.
+- **Point product `precip_point`** = the predictive median: 0 when p ≤ 0.5,
+  else Q_wet(1 − 0.5/p). It is the best daily series under absolute error
+  (Gneiting 2011), and `precip_mm` in the daily Zarr. As a median it rains on
+  too few days and has no extremes: never take totals, wet-day counts or
+  extremes from it.
+- **Realisations** (`PRECIP_N_REALISATIONS` = 50, `DELOS_PRECIP_REALISATIONS_PATH`,
+  array `precip` of shape time × point × member, float32, fixed seed): each
+  member draws its daily level from the AR(1) copula, and every Delos point
+  shares each day's level, so a member is a spatially coherent island field.
+  They carry the wet-day frequency, totals, spells and extremes, and are the
+  precipitation input for the CORDEX bias correction and the damage indices
+  (still to be wired in, §15).
+- **Why not a single series.** Quantile mapping or the former blend inflate one
+  series to restore the distribution, which costs point skill (Maraun 2013);
+  drawing from the predictive distribution does not (Wong et al. 2014). Out of
+  fold the point product beats CERRA by 0.28 mm/day MAE and the realisations
+  have the right wet-day frequency, where CERRA and the blend rain on 1.5–2× too
+  many days (§12.1).
+
+The former production blend is still computed and stored, as a comparison:
+
+```text
+precip_best      = occ_prob × precip_mean                     (hurdle mean)
 precip_best_eqm  = 0.6 · QM_seasonal(CERRA → obs) + 0.4 · precip_best
 ```
 
 - `QM_seasonal` (`bias_correct.fit_seasonal_precip_transfers` +
   `blended_precip_eqm`) is interpolation quantile mapping with a wet-day
-  correction (Gudmundsson et al. 2012) at `PRECIP_OCCURRENCE_MM` = 0.1 mm.
-- Transfers are fitted at day-of-year centres every 30 days, from station
-  (obs, CERRA) donor pairs within ±45 days. They fall back to the all-season pool
-  when fewer than 30 wet donors are available. They are fitted once per donor
-  pool.
-- The mapping is monotonic, so it keeps CERRA's day-matched timing; the model
-  term adds sub-grid structure.
+  correction (Gudmundsson et al. 2012) at `PRECIP_OCCURRENCE_MM` = 0.1 mm,
+  with transfers at day-of-year centres every 30 days from station (obs, CERRA)
+  donor pairs within ±45 days (all-season fallback below 30 wet donors).
 - In cross-validation the QM donors come from the training fold only.
-- `post_processing_cerra_downscaling.py` writes `precip_mm` from
-  `precip_best_eqm`. If that is absent it falls back to
-  `occ × gamma-fitted E[P|wet]` (from p50 and p90).
+- `post_processing_cerra_downscaling.py` falls back to `precip_best_eqm`, then
+  to `occ × gamma-fitted E[P|wet]`, only for stores without `precip_point`.
 
 ---
 
@@ -411,18 +509,33 @@ cp downscaling/config_template.py downscaling/config.py         # then edit path
 
 python run_pipeline_cerra_downscaling.py [--vars tmean precip ...]   # train + predict (~4 h)
 python post_processing_cerra_downscaling.py --both                   # daily Zarr + maps
-python run_step2_lightgbm_baseline.py                                # Step 2A (~30–35 h)
+python run_step2_lightgbm_baseline.py --out-dir <E:...> --model-name <name>   # Step 2 (~30–40 h)
+python run_step2_lightgbm_baseline.py --folds 6 8 9 11 12 ...       # development folds only
+python run_step2_compare.py --baseline <oof> --candidate <oof> --out-dir <dir>  # §11.4
 python -m downscaling.fold_sizing --folds 5 10 15 20                 # re-derive the fold count
 python -m impacts.damage_postprocessing                              # beta damage indices
 python -m projections.cordex_bias_correct                            # server: EQM of CORDEX
-pytest -q                                                            # 372 tests, ~3.5 min
+pytest -q                                                            # 431 tests, ~8 min
 ```
+
+- The pipeline first fits the precipitation calibration on
+  `PRECIP_CALIBRATION_OOF` and stops at once if that file is missing. After a
+  change to the model specification, run Step 2 on all folds first and point
+  the key at its new OOF parquet.
+- Long runs go from a frozen git worktree on the data drive (its `config.py`
+  copied, with absolute paths to the inputs), so editing the repository cannot
+  change a running job.
 
 Runtime notes (6-core i5, 64 GB RAM):
 
-- The production pipeline takes about 3.3 h of training plus 45 min of
-  prediction.
-- Step 2A takes about 2.2–2.8 h per fold.
+- The production pipeline (7 Dec 2026, BelowNormal, `OMP_NUM_THREADS=3`)
+  takes 3.1 h of training and 24 min of prediction, the realisations
+  included; post-processing takes a few minutes more.
+- A Step 2 run takes about 2–5 h per fold (2.2–2.8 h for the 18 Oct model).
+- PowerShell launchers: `Start-Process -PassThru` can report a null
+  `ExitCode` for a process that succeeded (the 7 Dec chain stopped before
+  post-processing for this reason). Read `$p.Handle` once right after starting,
+  or judge success by the log and the outputs.
 - `run_grouped_cv` checkpoints every fold: a `TRAINED` marker plus
   `oof.parquet`. After a crash, rerunning the same command reuses finished folds
   and retrains the interrupted one. **Move an old output directory aside before a
@@ -482,14 +595,19 @@ stations `no_1985_2005_coverage` to keep the split comparable.
   - train on all other folds;
   - predict the held-out stations with each station's own zone membership,
     through the same `predict.predict_rows` and constraints as production;
-  - add `precip_best_eqm` with training-fold QM donors.
+  - add `precip_best_eqm` with training-fold QM donors;
+  - after every fold, add `precip_point` with a calibration fitted on the other
+    folds' OOF rows (`oof.add_precip_point`; it needs at least two folds).
   - A fold with no training or no test rows stops the run.
 - **Scoring** (`metrics.py`).
   - Core metrics: MAE, RMSE, mean bias, deseasonalised Spearman ρ (each
     station's monthly means removed) and the predicted/observed variability ratio.
   - Each is computed station-weighted (all rows pooled) and region-weighted (mean
     of per-fold metrics).
-  - Precipitation is scored twice: model-only `precip_best` and production
+  - Every variable is scored by its production estimate (§6): `tmean_p50`,
+    `tmin_rec_p50`, `tmax_rec_p50`, `rh_p50`, `wind_p50`, `gust_p50`.
+  - Precipitation is scored three times: the point product `precip_point`
+    (production), the hurdle mean `precip_best` and the former blend
     `precip_best_eqm`.
   - Guardrails:
     - temperature: TXx/TNn and P05/P95 bias;
@@ -544,12 +662,166 @@ archive stations. Since 28 Nov 2026 it uses the same code as §11.1:
   that column and must be regenerated (`LOOCV_OVERWRITE`,
   `ENV_LOOCV_OVERWRITE` in `validation_config.py`).
 
+### 11.4 Comparing a candidate (since 4 Dec 2026)
+
+- **Development folds** 6, 8, 9, 11 and 12 hold every low coastal Aegean
+  station (the Delos-like set) plus two other regions. They were chosen before
+  any candidate ran; a candidate is screened on them (`--folds`, ~10–12 h) and
+  only a full 15-fold run counts. A later full run reuses the development-fold
+  checkpoints.
+- **`run_step2_compare.py`** pairs a candidate's OOF with a baseline's OOF and
+  raw CERRA on the same rows. Per station (≥ 365 days): MAE and bias of each
+  estimate. Per subset: the mean of the station differences, with a 90 %
+  station-block bootstrap CI (2,000 resamples). Subsets: all stations;
+  `coastal_low_aegean` (≤ 5 km from the coast, ≤ 150 m, ≤ 400 km from Delos;
+  36 stations); `within_150km` (11 stations).
+- **No preset gate** (a departure from §16, decided by the user on
+  4 Dec 2026): every candidate is shown against CERRA and the current model,
+  for all stations and the Delos-like subset, and the user picks per variable.
+- The precipitation distribution is scored by
+  `E:\Dilos_Validation\precip_distribution_2026-12-07\precip_eval.py` (outside
+  the repository): point MAE, CRPS, Brier scores at 0.1/1/20/50 mm, PIT, and
+  the realisations' wet-day frequency, heavy-day counts, Rx1day and
+  P(wet | wet yesterday) as ratios to the observations; calibration nested by
+  fold.
+
 ---
 
 ## 12. Results
 
-> **Pre-fix results.** Every number in §12 was produced before the code fixes of
-> 28 Nov 2026 (§17) and must be re-run (§15). The fixes that move them:
+### 12.1 Final comparison of 7 Dec 2026 (post-fix code, 15 folds)
+
+Two full 15-fold runs on the 4 Dec archive (with `hurs_dewpoint`), the frozen
+manifest (1,168 stations, 3,265,603 OOF station-days), scored with
+`run_step2_compare.py` (§11.4):
+
+- **baseline** `lightgbm_postfix`: the code of 28 Nov 2026 (absolute targets,
+  no early stopping, clamped tmin/tmax);
+- **candidate** `combined_es3_5277c23` (commit 5277c23): residual learning,
+  grouped early stopping of the residual models only, the diurnal range and
+  skew models, and RH trained also on dew-point RH (§6). **Chosen for
+  production by the user on 7 Dec 2026, for every variable.**
+
+Station-mean MAE, and the candidate's paired differences (negative = better)
+with 90 % station-block bootstrap CIs. "Delos-like" = the 36 low coastal Aegean
+stations, all in the development folds, so their numbers equal the development
+run's. RH is scored on ECA&D RH only.
+
+| Variable (estimate) | Stations | CERRA MAE | Baseline MAE | Candidate MAE | Cand. − CERRA, all | Cand. − CERRA, Delos-like | Cand. − baseline, all | Cand. − baseline, Delos-like |
+|---|---:|---:|---:|---:|---|---|---|---|
+| tmean (°C, p50) | 421 | 1.252 | 1.117 | 1.126 | **−0.126** [−0.151, −0.101] | **−0.053** [−0.082, −0.025] | +0.009 [−0.004, +0.022] | −0.028 [−0.077, +0.019] |
+| tmin (°C, rebuilt) | 452 | 1.632 | 1.549 | 1.514 | **−0.118** [−0.144, −0.093] | −0.037 [−0.120, +0.041] | **−0.034** [−0.052, −0.017] | **−0.074** [−0.145, −0.009] |
+| tmax (°C, rebuilt) | 442 | 1.826 | 1.513 | 1.533 | **−0.293** [−0.330, −0.254] | **−0.056** [−0.101, −0.012] | +0.020 [−0.001, +0.039] | −0.016 [−0.058, +0.022] |
+| Diurnal range (°C, rebuilt) | 439 | 2.443 | 2.072 | 2.021 | **−0.422** [−0.474, −0.369] | −0.004 [−0.106, +0.099] | **−0.052** [−0.074, −0.028] | **−0.109** [−0.167, −0.055] |
+| RH (%, p50) | 114 | 7.796 | 7.344 | 7.374 | **−0.42** [−0.56, −0.29] | −0.14 [−0.29, +0.03] | +0.03 [−0.14, +0.22] | **−0.59** [−1.08, −0.16] |
+| Wind (m/s, p50) | 339 | 1.133 | 1.146 | 1.113 | **−0.019** [−0.036, −0.003] | −0.001 [−0.037, +0.032] | **−0.033** [−0.056, −0.011] | −0.028 [−0.069, +0.013] |
+| Gust (m/s, p50) | 112 | 2.879 | 3.187 | 2.974 | +0.095 [−0.116, +0.315] | **−0.187** [−0.305, −0.073] | **−0.213** [−0.278, −0.152] | **−0.096** [−0.177, −0.017] |
+| Precipitation, point product (mm) | 517 | 2.117 | — | 1.840 | **−0.276** [−0.303, −0.249] | **−0.227** [−0.296, −0.158] (26 st.) | — | — |
+| Precipitation, former blend (mm) | 517 | 2.117 | 2.124 | 2.124 | +0.007 [−0.003, +0.018] | −0.009 [−0.026, +0.008] | 0 (identical) | 0 (identical) |
+
+Readings:
+
+1. **Temperature beats CERRA**, network-wide for every estimate. The gain over
+   CERRA is mostly bias removal (CERRA tmax −0.93 °C, DTR −1.43 °C). At the
+   Delos-like stations tmean and tmax beat CERRA; tmin and the range are on par.
+2. **The rebuilt extremes** improve tmin and the diurnal range on the baseline
+   everywhere, and most near Delos (within 150 km: tmin −0.117 [−0.235, −0.008],
+   tmax −0.081 [−0.163, −0.009], DTR −0.204 [−0.291, −0.129]). Network-wide the
+   rebuilt tmax ties the baseline's tmax (+0.020). The candidate's own clamped
+   `tmax_p50` is worse than the baseline's (+0.160; bias −0.53 against
+   −0.31 °C), which is why tmax is taken from the reconstruction.
+3. **RH**: both models beat CERRA network-wide; the dew-point training rows give
+   the Delos-like stations their RH skill (against CERRA: baseline +0.45
+   [−0.05, +1.03], candidate −0.14 [−0.29, +0.03]).
+4. **Wind** beats CERRA network-wide and is on par at the Delos-like stations.
+   Within 150 km of Delos (10 stations) the candidate is on par with CERRA
+   (+0.028 [−0.019, +0.069]) but its L2 mean is worse than the baseline's
+   (+0.115 [+0.001, +0.231]); the production estimate is the p50.
+5. **Gust** is on par with CERRA network-wide (baseline +0.31 worse) and better
+   at the Delos-like stations.
+6. **Precipitation**: the candidate's precipitation models are identical to the
+   baseline's (deterministic training, no early stopping), so the comparison is
+   of the products (§12.2).
+
+### 12.2 The precipitation products (7 Dec 2026, 15 folds)
+
+Candidate OOF, calibration nested by fold, stations with ≥ 365 days with both
+an observation and CERRA. CRPS of the full distribution is comparable with the
+MAE of a single series (for a point mass they are equal).
+
+| | All (517) | Delos-like (26) | Within 150 km (8) |
+|---|---:|---:|---:|
+| MAE: CERRA / blend / hurdle mean / **point product** | 2.117 / 2.124 / 2.097 / **1.840** | 1.289 / 1.280 / 1.267 / **1.062** | 0.905 / 0.901 / 0.910 / **0.689** |
+| Point − CERRA [90 % CI] | **−0.276** [−0.303, −0.249] | **−0.227** [−0.296, −0.158] | **−0.216** [−0.317, −0.119] |
+| CRPS of the distribution − CERRA MAE | −0.683 [−0.708, −0.661] | −0.454 [−0.511, −0.399] | −0.356 [−0.460, −0.260] |
+| Brier > 0.1 mm: distribution / CERRA / blend | 0.125 / 0.247 / 0.320 | 0.069 / 0.169 / 0.232 | 0.057 / 0.156 / 0.186 |
+| Brier > 20 mm: distribution / CERRA / blend | 0.022 / 0.030 / 0.029 | 0.013 / 0.019 / 0.018 | 0.008 / 0.012 / 0.012 |
+| Wet-day frequency ÷ obs: CERRA / blend / point / **realisations** | 1.54 / 1.95 / 0.75 / **0.92** | 1.63 / 2.32 / 0.75 / **1.01** | 1.67 / 1.71 / 0.60 / **0.89** |
+| Days > 20 mm ÷ obs: CERRA / blend / realisations | 0.71 / 0.68 / 1.09 | 0.73 / 0.70 / 0.79 | 0.59 / 0.58 / 0.75 |
+| Days > 50 mm ÷ obs: CERRA / blend / realisations | 0.38 / 0.50 / 1.22 | 0.36 / 0.47 / 0.84 | 0.36 / 0.55 / 0.75 |
+| Rx1day ÷ obs: CERRA / blend / realisations | 0.70 / 0.84 / 1.23 | 0.68 / 0.73 / 0.91 | 0.70 / 0.89 / 0.83 |
+| P(wet after a wet day) ÷ obs: CERRA / blend / realisations | 1.15 / 1.36 / 0.94 | 1.18 / 1.38 / 0.87 | 1.26 / 1.41 / 0.97 |
+
+- The PIT is flat: decile frequencies 0.098–0.104.
+- The point product wins on daily error everywhere but, being a median, keeps
+  only 60–75 % of the wet days and no heavy days; use the realisations for
+  anything distributional.
+- The realisations fix the wet-day overshoot that CERRA and the blend share.
+  Network-wide they overshoot heavy days (+9 % > 20 mm, +22 % > 50 mm); near
+  Delos they undershoot them by 15–25 %. On the development folds alone the
+  Delos-like ratios were 0.97 / 1.02 / 1.17: the difference comes from the tail
+  and φ, which are now fitted on all other folds.
+
+### 12.3 The Delos reference climate of 7 Dec 2026 (1985–2005 island means)
+
+Production rerun with 5277c23 + 2daaa30 on 1,203 stations (training 3.1 h,
+prediction with the realisations 24 min). Island means of the daily store,
+against raw CERRA at the same points and the 17 Oct reference (§12.5.4). The
+new and old daily island means correlate at 0.98–1.00.
+
+| Variable | Raw CERRA | 17 Oct reference | **7 Dec reference** |
+|---|---:|---:|---:|
+| tmean (°C) | 18.14 | 18.90 | **18.39** |
+| tmin (°C, rebuilt) | 15.78 | 15.84 | **15.69** |
+| tmax (°C, rebuilt) | 20.68 | 21.12 | **20.96** |
+| RH (%) | 68.8 | 67.3 | **67.9** |
+| Wind (m/s, p50) | 5.26 | 5.59 | **5.36** |
+| Gust (m/s, p50) | 12.49 | 14.79 | **14.22** |
+| Precipitation (mm/yr) | 323 | 335 (blend) | **314** (realisations, 5–95 % of members 277–346) |
+| Wet-day fraction (> 0.1 mm) | 0.236 | 0.307 (blend) | **0.132** (realisations, 0.125–0.138) |
+
+- The point product `precip_mm` totals only 77 mm/yr on 8.5 % of days: it is a
+  daily median, not a climate (§7). The former blend in the same run gives
+  332 mm on 29.8 % of days, its known wet-day overshoot.
+- Realisations: island-mean Rx1day 55 mm (members 43–72), 3.5 days > 20 mm per
+  year at a point.
+- The two points to watch from §12.5.4 are resolved: tmean sits +0.07 °C above
+  the tmin/tmax midpoint (was +0.42), and the island-wide range of mean tmean is
+  0.94 °C (was 1.9). No point-day breaks tmin ≤ tmean ≤ tmax.
+- Location: `E:\Dilos\production_2026-12-07\{output,models}` and
+  `E:\Dilos\output\delos_precip_realisations.zarr` (§4). The 17 Oct outputs
+  remain in `G:\Dilos\downscaling\{output,models}`.
+
+### 12.4 Development candidates (4–5 Dec 2026, development folds)
+
+- **Residual learning with single-region early stopping** (`residual_es`,
+  141049d) beat CERRA for tmean, tmin, tmax, DTR, wind and gust p50 and matched
+  it for RH, but the early stopping kept 1–496 trees at random and cut the
+  precipitation boosters to 7–41 trees (model-only MAE +0.42 mm/day on fold 6).
+  Fixed in 5277c23 (precipitation never early-stopped; median over three
+  held-out fold sets).
+- **Dew-point RH ablation** (`combined_68c38eb` against `residual_es`, same
+  early stopping): Delos-like RH MAE 5.02 → 4.43 %, −0.59 [−1.35, −0.01].
+- **CERRA forecast-stream extremes** (mx2t/mn2t of the 00 Z run, July 1995 test):
+  no better than the 3-hourly analysis extremes at stations (tmin MAE 1.64
+  against 1.60 network-wide, 1.32 against 1.26 Delos-like; tmax alike). The
+  forecast stream lowers the tmin warm bias (+0.66 → +0.31 °C), which residual
+  learning removes anyway, so the 1985–2005 download was dropped.
+
+### 12.5 Pre-fix record (18 Oct 2026 and earlier)
+
+> **Pre-fix results.** Every number in §12.5 was produced before the code fixes of
+> 28 Nov 2026 (§17) The fixes that moved them:
 > - the CERRA aspect sign and east-west scale, and sea-cell noise in it (231
 >   coastal stations): station and Delos zone memberships were mirrored N↔S;
 > - the DEM pixel lookup (392 of 516 Delos points read the neighbouring pixel);
@@ -559,7 +831,7 @@ archive stations. Since 28 Nov 2026 it uses the same code as §11.1:
 >
 > Treat the tables as the record of the 18 Oct state, not as the current skill.
 
-### 12.1 Benchmark of 18 Oct 2026 (Step 2A, 16 Oct archive; pre-fix)
+#### 12.5.1 Benchmark of 18 Oct 2026 (Step 2A, 16 Oct archive; pre-fix)
 
 Expanded-data LightGBM, 15 spatial folds, 1,168 stations, 3,265,603 out-of-fold
 station-days. Station-weighted; CERRA is scored on the same rows.
@@ -599,7 +871,7 @@ Readings:
 - not met for wind, gust and RH. Later candidates (TabM, CNN) must beat CERRA
   there too.
 
-### 12.2 Effect of the 16 Oct archive QC
+#### 12.5.2 Effect of the 16 Oct archive QC
 
 The archive's climatology screen compared every source record with CERRA on the
 record's own days. A reviewer excluded 78 records:
@@ -648,7 +920,7 @@ paired station-block bootstrap, 90 % CI:
 - MAE rewards dry under-prediction on a skewed variable, so this is a trade, not
   a plain regression.
 
-### 12.3 Heavy-precipitation events
+#### 12.5.3 Heavy-precipitation events
 
 Daily observed precipitation above each threshold, all 997 scored precipitation
 stations. CSI = H/(H+M+F); frequency bias = forecast events / observed events.
@@ -670,7 +942,7 @@ stations. CSI = H/(H+M+F); frequency bias = forecast events / observed events.
 - About six in seven 50 mm days are missed by every estimate.
 - The model-only hurdle mean cannot represent heavy days.
 
-### 12.4 The Delos reference climate (1985–2005 island means; pre-fix)
+#### 12.5.4 The Delos reference climate (1985–2005 island means; pre-fix)
 
 | Variable | 4 Oct reference | 17 Oct reference (current) |
 |---|---:|---:|
@@ -691,7 +963,7 @@ Two points to watch:
 - tmean now sits 0.42 °C above the tmin/tmax midpoint (0.24 °C before).
 - The island-wide tmean range grew from 1.5 to 1.9 °C.
 
-### 12.5 Earlier runs (history)
+#### 12.5.5 Earlier runs (history)
 
 - **21 Sep 2026:** 20-fold manifest, 20 Sep archive. Temperature, RH,
   precipitation and wind agreed with later runs to within ~0.05 MAE. Gust looked
@@ -752,8 +1024,11 @@ Two points to watch:
 | MPI-M-MPI-ESM-LR | SMHI-RCA4 | Gregorian |
 | ICHEC-EC-EARTH | DMI-HIRHAM5 | Gregorian |
 
-- **The projections still use the June 2026 reference.** They must be re-run
-  against a regenerated `delos_downscaled_daily.zarr` (§15).
+- **The projections still use the June 2026 reference.** They were deliberately
+  not re-run on 7 Dec 2026. Before they are, the precipitation truth must change:
+  `precip_mm` in the daily Zarr is now the point product (a median, with too few
+  wet days and no extremes), so EQM must take its target distribution from the
+  pooled realisations within each day-of-year window instead (§7, §15).
 
 ---
 
@@ -837,18 +1112,25 @@ Open questions:
 - When, if ever, should the indices be blended?
 
 Next step: regenerate on the current reference and the re-run CORDEX branch.
+`damage_postprocessing` reads `precip_mm`, which since 7 Dec 2026 is the point
+product: recession (a function of the precipitation total) and the freeze-thaw
+gate must instead be computed per precipitation realisation and reported as
+mean and spread (§7). Until that is wired in, do not run it on the new
+reference.
 
 ---
 
-## 15. Known defects and open work (28 Nov 2026)
+## 15. Known defects and open work (7 Dec 2026)
 
 | Issue | What to do |
 |---|---|
-| **Every result predates the code fixes of 28 Nov 2026** (§17): the reference (§12.4), Step 2A (§12.1–12.3), the CORDEX bias correction and the damage indices (§14). The projections and damage indices are older still (June 2026 reference). | In order: `python run_pipeline_cerra_downscaling.py` and `python post_processing_cerra_downscaling.py --both` (~4 h; back up `downscaling/output` first); `python run_step2_lightgbm_baseline.py` into a fresh output directory (~30–35 h); on the server `python -m projections.cordex_extract` (it shares the CERRA patch code that changed), `python -m projections.cordex_bias_correct`, `python -m projections.ba_postprocessing`; then `python -m impacts.damage_postprocessing` and `python -m impacts.damage_postprocessing_cordex`. Rewrite §12 and §14 from the new outputs. |
-| **Precipitation rains on too many days** (production blend +27 % wet days) and undercounts heavy days (−28 % at 20 mm, −43 % at 50 mm). | Candidates: a stricter occurrence threshold on the blend, an occurrence-preserving QM, or Step 2B/2C models. Validate with §12.3. |
-| **Pooled precipitation QM inflates island extremes.** Donors are every station in the domain, so a large CERRA value at Delos maps to the regional observed tail. Example (4 Oct reference): Delos on 2003-02-17 got 203 mm (CERRA 90 mm) while Naxos (34 km) observed 21 mm. | Restrict the donor pool by similarity or distance, or cap QM at the CERRA range of nearby donors; validate on `precip_eqm` extremes. |
-| **LightGBM overpredicts the Sicilian agrometeorological network's gust** by ≈ 5 m/s (22 masts, all in fold 13). The archive QC judged the series sound: GSOD reports a gust only on gusty days, and on matched days the network is 0.94 of the reference. | A sampling mismatch inside the training data. Address in Step 2B/2C, or with a reporting-regime feature. |
-| **Wind, gust and RH do not beat raw CERRA.** | Steps 2B/2C (§16). |
+| **The CORDEX bias correction, its ensemble statistics and the damage indices still rest on the June 2026 reference** (§13, §14). They were deliberately not re-run with the 7 Dec reference. | First wire in the precipitation realisations (next row); then, on the server, `python -m projections.cordex_extract` (it shares the CERRA patch code that changed on 28 Nov), `python -m projections.cordex_bias_correct`, `python -m projections.ba_postprocessing`; then the damage indices. Rewrite §13–§14 from the new outputs. |
+| **The realisations are not yet consumed.** `precip_mm` in the daily Zarr is the point product; anything distributional (CORDEX EQM, recession, freeze-thaw, precipitation maps from post-processing) must read `DELOS_PRECIP_REALISATIONS_PATH`. | CORDEX EQM: pool the realisations within each day-of-year window as the target distribution. Damage: compute per member, report mean and spread. Post-processing maps of annual precipitation and wet days: from the realisations. |
+| **Realisation extremes near Delos run 15–25 % low** (days > 20 / > 50 mm, Rx1day within 150 km, §12.2), and high network-wide. One tail (ξ, scale) serves the whole domain. | Try a tail fitted on Delos-like stations or with a covariate, scored nested by fold on the §12.2 ratios. |
+| **Gust is only on par with CERRA network-wide** (+0.10 m/s, CI includes 0). LightGBM overpredicted the Sicilian agrometeorological network's gust by ≈ 5 m/s in earlier runs (22 masts, fold 13): GSOD reports a gust only on gusty days, the network every day. | A reporting-regime feature, or Step 2B/2C (§16). |
+| **Wind within 150 km of Delos**: the candidate's L2 mean is worse than the baseline's (+0.12 m/s, 10 stations); the production p50 is on par with CERRA. | Watch in Step 2B/2C. |
+| **The rebuilt tmin/tmax have no p10/p90 of their own**; the stored `tmin_p10/p90`, `tmax_p10/p90` come from the direct quantile models. | Shift them so their p50 equals the reconstruction, or train range/skew quantiles, when uncertainty bands are needed (Step 3). |
+| **Pooled precipitation QM inflates island extremes** (the former blend only). Example (4 Oct reference): Delos on 2003-02-17 got 203 mm (CERRA 90 mm) while Naxos (34 km) observed 21 mm. | Moot while the blend is only a comparison. |
 | **An old CERRA cache is trusted once.** The coordinate record is new, so on its first read the cache adopts the caller's coordinates for every id it already holds. | If a station may have moved since the cache was built, delete its rows (or the cache) before the re-run. |
 | **The sea-level figure's 0.8 m rise has no confirmed source.** It was labelled the "IPCC RCP4.5 median for 2100"; AR5 gives about 0.5 m for RCP4.5 by 2100. | Choose and cite a scenario value. |
 
@@ -865,18 +1147,18 @@ result.
 ```text
 versioned source snapshots
   → canonical station archive + frozen fold manifest     [Step 1]  done
-  → common out-of-fold prediction archive, all models    [Step 2]  2A done; 2B, 2C open
+  → common out-of-fold prediction archive, all models    [Step 2]  2A done, improved LightGBM chosen 7 Dec; 2B, 2C open
   → versioned 516-point reference ensemble               [Step 3]  not started
   → QDM / ISIMIP3BASD-adjusted CORDEX projections        [Step 4]  not started
 ```
 
-| Step | Status (28 Nov 2026) |
+| Step | Status (7 Dec 2026) |
 |---|---|
-| 1. Station archive | **Done** (in `station-archive`). Current build 16 Oct 2026: 1,546 canonical stations, 1,203 with 1985–2005 data, 9,503,860 daily values, 2.1 % same-station fallbacks, 0 values adjusted. E-OBS as a gridded comparator is out of scope. |
-| 2A. Expanded-data LightGBM under grouped spatial CV | **Done** (§12). The exit criterion is met for temperature and partly for precipitation. |
+| 1. Station archive | **Done** (in `station-archive`). Current build 16 Oct 2026: 1,546 canonical stations, 1,203 with 1985–2005 data, 9,503,860 daily values, 2.1 % same-station fallbacks, 0 values adjusted. The 4 Dec 2026 rebuild adds the derived variable `hurs_dewpoint` (RH of GSOD's daily mean temperature and dew point, Magnus / Alduchov–Eskridge), with every other variable bit-identical. E-OBS as a gridded comparator is out of scope. |
+| 2A. Expanded-data LightGBM under grouped spatial CV | **Done** (§12.5). On 7 Dec 2026 an improved LightGBM (residual learning, grouped early stopping, diurnal range and skew, dew-point RH, the calibrated precipitation distribution) replaced it in production after a full 15-fold comparison (§12.1–12.2). It beats CERRA for temperature, RH, wind and precipitation and is on par for gust. The selection had no preset gate: the user chose per variable from the tables (§11.4). |
 | 2B. TabM-mini control | Not started; needs a PyTorch environment. |
 | 2C. CERRA-patch CNN, final comparison | Not started. |
-| 3. Reference ensemble with uncertainty | Not started. Production uses the single LightGBM field. |
+| 3. Reference ensemble with uncertainty | Not started. Production uses the single LightGBM field; precipitation already carries 50 realisations. |
 | 4. QDM / ISIMIP3BASD replacing EQM | Not started. EQM remains in production. |
 
 ### Step 1 — the station archive (summary)
@@ -1002,6 +1284,9 @@ support here.
 | 2026-10-16 | Archive climatology screen; 78 records excluded by reviewer decision. |
 | 2026-10-17/18 | Reference regenerated; Step 2A re-scored on the same folds (§12.2); heavy-precipitation event scores (§12.3). One crash mid-run, recovered by resume. |
 | 2026-11-28 | Repository restructured: `projections/` (CORDEX chain, incl. `cordex_extract` from `downscaling/`) and `impacts/` (damage indices, sea-level figure); tests tracked. Fixed: CERRA aspect sign and east-west scale and the DEM aspect convention; `cerra_elev_m` from the predictor cells; CV scores the constrained production estimator; silent skips (model loading, stale boosters, empty folds, missing CERRA files, failed downloads, failed CORDEX models) now raise or exit non-zero; cache detects moved stations and new columns; LOOCV precipitation masking and cubic CERRA in its blend; freeze-thaw gate at 0.1 mm; partial CORDEX years dropped; Thornthwaite day-length factor; `--var` provenance. Derived features, prediction, variable sets, map helpers and CORDEX run loops each defined once. `requirements.txt` gains `pyarrow` and pins `zarr<3`. CITATIONS.md re-verified (about half the entries corrected). All results flagged pre-fix. |
+| 2026-12-04 | Plan to beat CERRA (temperature, precipitation) and match it (RH, wind, gust), with no preset gate: the user picks per variable from paired comparisons. `--folds/--vars/--out-dir` for Step 2; development folds 6 8 9 11 12. Residual learning over CERRA with spatially grouped early stopping; diurnal range and skew models with tmin/tmax rebuilt from them (Lange 2019); `precip_distribution.py`; `run_step2_compare.py`. Archive rebuilt with `hurs_dewpoint`; RH trains on it with `rh_definition`. CERRA forecast-stream extremes tested and dropped (§12.4). |
+| 2026-12-05 | Early stopping restricted to the residual models and made the median over three held-out fold sets (5277c23), after single-region stopping cut the precipitation boosters to 7–41 trees. |
+| 2026-12-07 | Full 15-fold runs of the post-fix baseline and of 5277c23 (§12.1–12.2). The user chose 5277c23 for every variable, with tmin/tmax rebuilt, wind and gust p50, and precipitation as the calibrated point product plus 50 realisations (2daaa30). Production rerun with it (§12.3); CORDEX bias correction and damage indices deliberately not re-run. |
 
 ---
 

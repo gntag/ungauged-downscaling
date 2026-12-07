@@ -55,7 +55,7 @@ conventions, evaluation results and the research roadmap), see
                  │                            │                 │
                  └──────────────┬─────────────┴─────────────────┘
                                 ▼
-          LightGBM: station value = f(CERRA, geography, season)
+     LightGBM: station value − CERRA = f(CERRA, geography, season)
               trained on ~1,200 stations, 1985–2005
                                 ▼
           predict at the 516 Delos points  →  historical reference
@@ -71,18 +71,37 @@ The differences between the windy north coast, the sheltered south and the
 113 m summit of Mount Kynthos come from static features: elevation, distance to
 the coast, wind fetch over open sea in eight directions, and terrain.
 
+**Learning the correction, not the weather.** Each model learns how a station
+differs from CERRA on the same day, and CERRA is added back at prediction. The
+number of boosting rounds is chosen on whole held-out regions, so a correction
+that does not carry over to unseen regions shrinks back towards CERRA. Daily
+minimum and maximum temperature are rebuilt from the predicted mean, diurnal
+range and the position of the mean inside that range, so tmin ≤ tmean ≤ tmax
+always holds.
+
 **Weighting towards stations like Delos.** Temperature and humidity models are
 trained four times, once for each of four island "zones" (north-facing coast,
 south-facing coast, ridge, transitional). Training stations that resemble each
 zone (low, coastal, insular) count more. Each grid point blends the four models
 by how much it belongs to each zone. Precipitation, wind and gust use one pooled
-model each.
+model each. Humidity also learns from stations that report only dew point, which
+adds 20 low coastal Aegean stations to the 5 that report humidity directly.
 
-**Precipitation.** The model alone predicts a near-constant amount on every wet
-day, which underestimates totals and misses extremes. The final daily value
-blends quantile-mapped CERRA (60 %), which keeps CERRA's real day-to-day timing
-while correcting its distribution, with the model estimate (40 %), which adds
-local structure.
+**Precipitation: two products.** The models predict, for every point and day,
+a whole distribution: the chance of rain and the wet-day amounts from light to
+extreme. It is calibrated on stations the model never saw. Two products come
+from it:
+
+- a **daily point series**, the middle of the distribution, which is the best
+  guess for any single day;
+- **50 realisations**: equally likely daily series drawn from the
+  distribution, with realistic dry spells, wet-day frequency and extremes.
+  Use these for totals, counts of wet or heavy-rain days, and anything
+  downstream.
+
+No single series can do both jobs: a series tuned for daily accuracy rains on
+too few days and misses the extremes, and one with the right extremes is less
+accurate day by day.
 
 **Honest evaluation.** Stations are split into 15 geographic groups. Each group
 is predicted by a model trained on the other 14, so every score comes from
@@ -94,29 +113,33 @@ days, is the baseline the model has to beat.
 
 ## Results at a glance
 
-> These are the scores of 18 October 2026. Code fixes made on 28 November 2026
-> change the terrain features and the zone weighting, so every result below must
-> be re-run ([AGENTS.md §15](AGENTS.md#15-known-defects-and-open-work-28-nov-2026)).
+Out-of-fold scores of 7 December 2026, 15 folds, mean absolute error (MAE)
+averaged over stations. "Delos-like" means the 36 low coastal Aegean stations
+(26 for precipitation, 5 for humidity). Each difference has a 90 % confidence
+interval; "on par" means it includes zero.
 
-Out-of-fold scores at 1,168 held-out stations, mean absolute error (MAE):
+| Variable | Model | Raw CERRA | Verdict, all stations | Verdict, Delos-like |
+|---|---:|---:|---|---|
+| Mean temperature | **1.13 °C** | 1.25 °C | better (−0.13) | better (−0.05) |
+| Max temperature | **1.53 °C** | 1.83 °C | better (−0.29) | better (−0.06) |
+| Min temperature | **1.51 °C** | 1.63 °C | better (−0.12) | on par |
+| Diurnal range | **2.02 °C** | 2.44 °C | better (−0.42) | on par |
+| Relative humidity | **7.37 %** | 7.80 % | better (−0.42) | on par |
+| Wind | **1.11 m/s** | 1.13 m/s | better (−0.02) | on par |
+| Gust | 2.97 m/s | 2.88 m/s | on par | better (−0.19) |
+| Precipitation (daily point series) | **1.84 mm** | 2.12 mm | better (−0.28) | better (−0.23) |
 
-| Variable | Model | Raw CERRA | Verdict |
-|---|---:|---:|---|
-| Mean temperature | **1.06 °C** | 1.14 °C | better; CERRA's cold bias removed |
-| Max temperature | **1.34 °C** | 1.54 °C | better; −0.5 °C bias removed |
-| Min temperature | **1.55 °C** | 1.59 °C | slightly better |
-| Precipitation (final blend) | 2.09 mm | 2.08 mm | tie on MAE; better correlation and extremes |
-| Relative humidity | 6.9 % | 6.8 % | not better |
-| Wind | 1.17 m/s | 1.11 m/s | not better |
-| Gust | 3.44 m/s | 2.73 m/s | not better |
+The precipitation realisations rain on about the right number of days (0.92 of
+observed network-wide, 1.01 at Delos-like stations), where CERRA rains on 1.5–1.6
+times too many. Near Delos they produce 15–25 % too few heavy-rain days.
 
-For heavy rain (days above 10, 20 and 50 mm), the final precipitation blend
-scores slightly better than CERRA at every threshold (critical success index
-0.27 / 0.19 / 0.10). It still predicts too few heavy days.
+The Delos reference climate (1985–2005 island means, production of 7 December
+2026): mean temperature 18.4 °C (min 15.7, max 21.0), relative humidity 68 %,
+wind 5.4 m/s, gust 14.2 m/s, and from the realisations 314 mm of precipitation a
+year on 13 % of days. Details: [AGENTS.md §12.3](AGENTS.md#123-the-delos-reference-climate-of-7-dec-2026-19852005-island-means).
 
-The 17 October reference gives Delos a mean temperature of 18.9 °C and 335 mm of
-rain a year (1985–2005). Full tables, confidence intervals and the effect of
-each data update: [AGENTS.md §12](AGENTS.md#12-results).
+Full tables, the comparison with the previous model, and earlier results:
+[AGENTS.md §12](AGENTS.md#12-results).
 
 ---
 
@@ -127,8 +150,8 @@ each data update: [AGENTS.md §12](AGENTS.md#12-results).
   at about 8 GB.
 - **Disk.** About **750 GB** for the CERRA files (full domain, 1985–2005, six
   variables), plus a few GB of feature caches. Put both on a data drive.
-- **Time.** Training and predicting the reference takes ~4 hours on a 6-core
-  desktop. The full cross-validation benchmark takes ~1.5 days.
+- **Time.** Training and predicting the reference takes ~4–5 hours on a
+  6-core desktop. The full cross-validation benchmark takes ~1.5–2 days.
 - **Accounts.** A Copernicus Climate Data Store account (free) for CERRA and the
   land-sea masks.
 - **For the projection step only:** access to the CORDEX EUR-11 archive (ESGF).
@@ -173,6 +196,8 @@ STATION_ARCHIVE_DIR = Path("/path/to/station_archive")   # the built archive
 CACHE_DIR           = Path("/path/with/space/cache")     # CERRA + geo feature caches
 VALIDATION_DIR      = Path("/path/with/space/validation")  # legacy LOOCV outputs
 CERRA_DIR           = Path("/path/with/space/cerra_data")  # optional: default is ./cerra_data
+PRECIP_CALIBRATION_OOF = Path(".../oof_<run>.parquet")     # a full cross-validation run of the model
+DELOS_PRECIP_REALISATIONS_PATH = Path("/path/with/space/delos_precip_realisations.zarr")
 # server only:
 CORDEX_DIR          = Path("/path/to/CORDEX/archive")
 CORDEX_OUTPUT_DIR   = Path("/path/to/cordex_downscaled/output")
@@ -221,10 +246,13 @@ python run_pipeline_cerra_downscaling.py --vars precip # retrain one variable
 ```
 
 Retraining one variable works only on a model directory built with the current
-features. After a change to the features (such as the fixes of 28 November 2026),
-retrain all variables; the pipeline refuses to mix old and new models.
+features. After a change to the features, retrain all variables; the pipeline
+refuses to mix old and new models.
 
-The run has nine steps:
+The run first fits the precipitation calibration on the out-of-fold predictions
+of a full cross-validation run of the same model (`PRECIP_CALIBRATION_OOF` in
+`config.py`, step 3 below) and stops at once if that file is missing. Then it
+has nine steps:
 
 1. Load station observations from the archive.
 2. Extract CERRA at the stations.
@@ -233,12 +261,13 @@ The run has nine steps:
 5. Compute geographic features.
 6. Compute zone memberships.
 7. Compute station weights.
-8. Train 63 LightGBM models.
-9. Predict the grid.
+8. Train 71 LightGBM models.
+9. Predict the grid, and write the precipitation realisations.
 
 CERRA and geographic features are cached per location, so a rerun only extracts
 locations it has not seen, or whose coordinates changed. The result is
-`downscaling/output/delos_downscaled.zarr`.
+`downscaling/output/delos_downscaled.zarr`, plus the realisations store at
+`DELOS_PRECIP_REALISATIONS_PATH` (~0.8 GB; put it on a data drive).
 
 ### 2. Turn it into daily values and maps
 
@@ -252,14 +281,17 @@ This writes `downscaling/output/delos_downscaled_daily.zarr`, PNG maps and
 ### 3. Evaluate (optional, long)
 
 ```bash
-python run_step2_lightgbm_baseline.py
+python run_step2_lightgbm_baseline.py --out-dir <data drive>/my_run --model-name my_run
+python run_step2_compare.py --baseline <old oof.parquet> --candidate <new oof.parquet> --out-dir <dir>
 ```
 
-This runs grouped spatial cross-validation over 15 frozen geographic folds and
-writes out-of-fold predictions, a metric table and guardrails to
-`<station archive>/derived/step2_output/`. Finished folds are checkpointed: if
-the machine stops, run the same command again and it resumes. To re-derive the
-number of folds:
+The first runs grouped spatial cross-validation over 15 frozen geographic folds
+and writes out-of-fold predictions, a metric table and guardrails (default
+`<station archive>/derived/step2_output/`). `--folds 6 8 9 11 12` runs only the
+development folds, which hold every low coastal Aegean station. Finished folds
+are checkpointed: if the machine stops, run the same command again and it
+resumes. The second compares two runs and raw CERRA station by station, with
+bootstrap confidence intervals. To re-derive the number of folds:
 
 ```bash
 python -m downscaling.fold_sizing --folds 5 10 15 20
@@ -273,6 +305,10 @@ It was designed for a 126-station network; Phase 2 files from before
 
 ### 4. Projections (`projections/`, on the server holding CORDEX)
 
+> Not yet re-run on the 7 December 2026 reference. Before they are, the
+> precipitation bias correction must read the realisations instead of the daily
+> point series ([AGENTS.md §15](AGENTS.md#15-known-defects-and-open-work-7-dec-2026)).
+
 ```bash
 python -m projections.cordex_extract        # CORDEX → the 516 points
 python -m projections.cordex_bias_correct   # empirical quantile mapping vs the reference
@@ -284,6 +320,10 @@ Each script exits non-zero and lists the failures if any model could not be
 processed. Logs go to `projections/logs/`.
 
 ### 5. Impacts (`impacts/`, beta)
+
+> Do not run `damage_postprocessing` on the 7 December 2026 reference yet: it
+> reads the daily point precipitation, and recession needs realistic totals. It
+> must first be moved to the realisations.
 
 ```bash
 python -m impacts.damage_postprocessing          # from the historical reference
@@ -302,18 +342,27 @@ python -m impacts.plot_delos_sealevel            # sea-level exposure map (DEM o
 |---|---|
 | `tmean_c`, `tmin_c`, `tmax_c` | temperature, °C |
 | `rh_pct` | relative humidity, % |
-| `precip_mm` | precipitation (final blend), mm |
-| `wind_ms`, `gust_ms` | mean wind and gust, m/s |
+| `precip_mm` | precipitation, daily point series (best single-day guess), mm |
+| `wind_ms`, `gust_ms` | wind and gust (median estimates), m/s |
 | `time` | int64 nanoseconds since 1970-01-01 |
 | `lat`, `lon`, `elevation_m` | the grid points |
 
+`tmin_c` and `tmax_c` are rebuilt from the mean, diurnal range and skew.
+
+**`delos_precip_realisations.zarr`** (at `DELOS_PRECIP_REALISATIONS_PATH`): array
+`precip` of shape `(time, point, member)`, 50 equally likely daily precipitation
+series. Every point shares each day's random draw, so each member is a coherent
+island-wide field. Use it for totals, wet-day and heavy-rain counts, dry spells
+and extremes.
+
 **`delos_downscaled.zarr`** holds the full model output:
 
-- quantiles (`<var>_p10/p50/p90`);
+- quantiles (`<var>_p10/p50/p90`), the rebuilt `tmin_rec_p50`, `tmax_rec_p50`,
+  and the diurnal range and skew (`dtr_p50`, `skew_p50`);
 - wind and gust means;
-- precipitation occurrence probability, wet-day quantiles up to p99, the wet-day
-  mean `precip_mean`, and both precipitation estimates (`precip_best`,
-  `precip_best_eqm`).
+- precipitation occurrence probability, wet-day quantiles up to p99 (the inputs
+  of the distribution), the point series `precip_point`, and two older
+  estimates kept for comparison (`precip_best`, `precip_best_eqm`).
 
 ```python
 import zarr, pandas as pd
@@ -342,6 +391,7 @@ downscaling/                      library (a namespace package, run from the rep
   geo_features.py                 coast distance, fetch, terrain, aspect convention
   similarity.py                   zone memberships and station weights
   train.py, predict.py            features, LightGBM training, constrained prediction
+  precip_distribution.py          precipitation distribution, calibration, realisations
   bias_correct.py                 quantile mapping (CORDEX EQM, precipitation QM)
   fold_manifest.py, fold_sizing.py, oof.py, metrics.py   evaluation
   maps.py                         coastline and grid helpers for map figures
@@ -360,6 +410,7 @@ impacts/                          consumers of the climate results (beta)
 run_pipeline_cerra_downscaling.py         build the reference
 post_processing_cerra_downscaling.py      daily values + maps
 run_step2_lightgbm_baseline.py            cross-validated benchmark
+run_step2_compare.py                      compare two benchmark runs and CERRA
 run_loocv_validation.py                   legacy validation
 cerra_data/, land_mask/, raster/          data acquisition
 tests/                                    tests of the root scripts
@@ -378,7 +429,7 @@ CITATIONS.md                              literature behind the design
   - derived features are defined once and shared by training, prediction and
     validation;
   - CERRA precipitation is already in mm.
-- **Tests:** `pytest -q` from the repository root (372 tests, ~3.5 minutes;
+- **Tests:** `pytest -q` from the repository root (431 tests, ~8 minutes;
   `pytest.ini` sets the path and the test folders). Tests that need the
   station-archive package, the S2Coast shapefile or local CERRA files skip when
   those are absent.
@@ -408,7 +459,8 @@ material. First results, from the June 2026 reference and before the fixes of
   mechanism, and it **declines** under RCP4.5 and RCP8.5 as the region dries.
 
 These numbers are preliminary, unvalidated against any field survey, and must be
-regenerated. See [AGENTS.md §14](AGENTS.md#14-damage-functions-beta).
+regenerated from the precipitation realisations. See
+[AGENTS.md §14](AGENTS.md#14-damage-functions-beta).
 
 ---
 
@@ -418,14 +470,17 @@ regenerated. See [AGENTS.md §14](AGENTS.md#14-damage-functions-beta).
   is measured at held-out regional stations.
 - Temperature skill partly reflects interpolation: temperature anomalies stay
   correlated over hundreds of kilometres.
-- Wind, gust and humidity are not yet better than raw CERRA.
-- Precipitation falls on too many days and too few heavy days.
-- Every published result predates the code fixes of 28 November 2026 and is
-  waiting to be re-run.
+- Gust is only on par with raw CERRA across the network. At the stations most
+  like Delos, minimum temperature, diurnal range, humidity and wind are on par
+  with CERRA rather than better.
+- The daily point precipitation has too few wet days and no extremes by design;
+  the realisations carry those, but near Delos they still produce 15–25 % too
+  few heavy-rain days.
+- The projections and impact indices still use the June 2026 reference.
 
 Open work and the planned next steps (neural-network candidates, a reference
 ensemble with uncertainty, trend-preserving bias adjustment) are listed in
-[AGENTS.md §15–16](AGENTS.md#15-known-defects-and-open-work-28-nov-2026).
+[AGENTS.md §15–16](AGENTS.md#15-known-defects-and-open-work-7-dec-2026).
 
 ---
 
