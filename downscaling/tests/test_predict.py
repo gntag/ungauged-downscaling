@@ -182,3 +182,32 @@ def test_load_models_refuses_boosters_built_on_other_features(tmp_path, stamp):
         (model_dir / FEATURE_STAMP_FILE).write_text(stamp)
     with pytest.raises(RuntimeError, match="retrain all variables"):
         load_models(model_dir)
+
+
+def test_calibration_adds_the_point_product_and_writes_realisations(tmp_path):
+    """With the out-of-fold calibration, the store gains precip_point (the
+    calibrated median of the store's own distribution inputs) and a separate
+    time x point x member store of realisations."""
+    from downscaling import precip_distribution as pdist
+    model_dir = _train_minimal_models(tmp_path)
+    levels = np.linspace(0, 1, 11)
+    cal = pdist.Calibration(np.array([0.0, 1.0]), np.array([0.05, 0.95]), pdist.TailParams(0.1, 0.5),
+                            pdist.LevelMap(levels, levels), 0.5)
+    out, real = tmp_path / "out.zarr", tmp_path / "real.zarr"
+    predict_delos(_make_cerra_delos(), _make_delos_geo(), model_dir, out,
+                  precip_calibration=cal, realisations_path=real, n_realisations=5)
+    store = zarr.open(str(out), mode="r")
+    n_t, n_p = store["tmean_p50"].shape
+    wet_q = np.stack([store[c][:].ravel() for c in pdist.WET_COLUMNS], axis=1)
+    expected = pdist.point(cal, store["precip_occurrence_prob"][:].ravel(), wet_q).reshape(n_t, n_p)
+    np.testing.assert_allclose(store["precip_point"][:], expected, rtol=1e-6)
+
+    members = zarr.open(str(real), mode="r")
+    assert members["precip"].shape == (n_t, n_p, 5)
+    assert np.all(members["precip"][:] >= 0)
+    np.testing.assert_array_equal(members["time"][:], store["time"][:])
+    assert members.attrs["phi"] == 0.5
+
+
+def test_without_calibration_there_is_no_point_product(zarr_output):
+    assert "precip_point" not in zarr_output

@@ -20,7 +20,10 @@ those models to every point in the Delos target grid.
   Step 6  Compute soft zone memberships for Delos and stations (similarity.py)
   Step 7  Compute per-zone donor-similarity weights for training (similarity.py)
   Step 8  Build training DataFrame and train per-zone LightGBM models (train.py)
-  Step 9  Apply zone-ensemble models to Delos grid, write output Zarr (predict.py)
+  Step 9  Apply zone-ensemble models to Delos grid, write output Zarr (predict.py),
+          with the point precipitation precip_point and a separate store of
+          precipitation realisations; their calibration is fitted on the Step 2
+          out-of-fold predictions (config.PRECIP_CALIBRATION_OOF)
 
 FEATURES
 --------
@@ -60,23 +63,28 @@ USAGE
 from __future__ import annotations
 
 import argparse
+import json
 import time
 
 import pandas as pd
 
+from downscaling import precip_distribution as pdist
 from downscaling.cache import cerra_at, geo_at, load_delos_points, station_locations
 from downscaling.config import (
+    DELOS_PRECIP_REALISATIONS_PATH,
     EARLY_STOPPING_PATIENCE,
     FOLD_MANIFEST_PATH,
     MODEL_DIR,
     OUT_DIR,
     ELEVATION_OVERRIDES_PATH,
+    PRECIP_CALIBRATION_OOF,
+    PRECIP_N_REALISATIONS,
     STATION_ARCHIVE_DIR,
     YEAR_END,
     YEAR_START,
 )
 from downscaling.fold_manifest import load_fold_manifest
-from downscaling.oof import precip_donor_pairs, zone_features
+from downscaling.oof import fit_precip_calibration, precip_donor_pairs, zone_features
 from downscaling.predict import predict_delos
 from downscaling.similarity import (
     N_ZONES,
@@ -101,6 +109,8 @@ def main() -> None:
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    # First, so a missing out-of-fold file stops the run before hours of training.
+    calibration = _precip_calibration()
 
     # ── 1. Station observations ──────────────────────────────────────────────
     print("━━ 1/9  Loading station observations from the consolidated archive")
@@ -205,8 +215,31 @@ def main() -> None:
         donor_obs=donors["prcp_mm"].to_numpy(),
         donor_cerra=donors["cerra_precip"].to_numpy(),
         donor_doy=pd.to_datetime(donors["date"]).dt.dayofyear.to_numpy(),
+        precip_calibration=calibration,
+        realisations_path=DELOS_PRECIP_REALISATIONS_PATH,
+        n_realisations=PRECIP_N_REALISATIONS,
     )
-    print(f"   output written to {output_path} ({time.time()-t0:.0f}s)")
+    print(f"   output written to {output_path} and {DELOS_PRECIP_REALISATIONS_PATH} "
+          f"({time.time()-t0:.0f}s)")
+
+
+def _precip_calibration() -> pdist.Calibration:
+    """
+    Fit the precipitation calibration on the Step 2 out-of-fold predictions
+    (config.PRECIP_CALIBRATION_OOF) and record it beside the models.
+    """
+    if not PRECIP_CALIBRATION_OOF.exists():
+        raise SystemExit(f"PRECIP_CALIBRATION_OOF does not exist: {PRECIP_CALIBRATION_OOF}. "
+                         "precip_point needs the out-of-fold predictions of a full Step 2 run.")
+    oof = pd.read_parquet(PRECIP_CALIBRATION_OOF,
+                          columns=["station_id", "date", "obs_prcp_mm", "precip_occ_prob",
+                                   *pdist.WET_COLUMNS])
+    calibration = fit_precip_calibration(oof)
+    record = {"source_oof": str(PRECIP_CALIBRATION_OOF), **pdist.calibration_to_dict(calibration)}
+    (MODEL_DIR / "precip_calibration.json").write_text(json.dumps(record, indent=1))
+    print(f"   precipitation calibration from {PRECIP_CALIBRATION_OOF.name}: "
+          f"tail xi {calibration.tail.xi:+.3f} scale {calibration.tail.scale:.3f}, phi {calibration.phi:.3f}")
+    return calibration
 
 
 if __name__ == "__main__":

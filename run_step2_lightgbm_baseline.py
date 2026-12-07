@@ -18,8 +18,9 @@ Phases:
   Phase 2  CERRA (cubic interpolation) and geo features at every included
            station and at the Delos grid, through the id-keyed cache in
            config.CACHE_DIR: only stations missing from it are extracted.
-  Phase 3  Run grouped spatial-fold CV (downscaling.oof.run_grouped_cv),
-           including the production precip estimate precip_best_eqm.
+  Phase 3  Run grouped spatial-fold CV (downscaling.oof.run_grouped_cv), then
+           add the production point precipitation precip_point, its
+           calibration fitted on the other folds (oof.add_precip_point).
   Phase 4  Compute the metric/guardrail table (downscaling.metrics) and
            write both the OOF archive and the report to
            <STATION_ARCHIVE_DIR>/derived/step2_output/ (or --out-dir).
@@ -55,7 +56,7 @@ from downscaling.config import (
 )
 from downscaling.fold_manifest import build_fold_manifest, load_fold_manifest, save_fold_manifest
 from downscaling.metrics import compute_guardrails, compute_metric_table
-from downscaling.oof import run_grouped_cv, zone_features
+from downscaling.oof import add_precip_point, run_grouped_cv, zone_features
 from downscaling.similarity import compute_zone_memberships
 
 # Outputs live on E: (STATION_ARCHIVE_DIR's drive), never on the repository
@@ -66,15 +67,18 @@ from downscaling.similarity import compute_zone_memberships
 # built for an older station set.
 _OUT_DIR = STATION_ARCHIVE_DIR / "derived" / "step2_output"
 
+# The production daily estimates (post_processing_cerra_downscaling.py), plus
+# two precipitation comparisons.
 _VARIABLE_SPEC = {
     "tmean": ("obs_tmean_c", "tmean_p50"),
-    "tmin": ("obs_tmin_c", "tmin_p50"),
-    "tmax": ("obs_tmax_c", "tmax_p50"),
+    "tmin": ("obs_tmin_c", "tmin_rec_p50"),            # rebuilt from mean, range and skew
+    "tmax": ("obs_tmax_c", "tmax_rec_p50"),
     "rh": ("obs_rh_pct", "rh_p50"),
+    "precip_point": ("obs_prcp_mm", "precip_point"),   # production point product (AGENTS.md §7)
     "precip": ("obs_prcp_mm", "precip_best"),          # model-only hurdle amount
-    "precip_eqm": ("obs_prcp_mm", "precip_best_eqm"),  # production estimate (AGENTS.md §7)
-    "wind": ("obs_wdsp_ms", "wind_mean"),
-    "gust": ("obs_gust_ms", "gust_mean"),
+    "precip_eqm": ("obs_prcp_mm", "precip_best_eqm"),  # the former production blend
+    "wind": ("obs_wdsp_ms", "wind_p50"),
+    "gust": ("obs_gust_ms", "gust_p50"),
 }
 
 
@@ -192,6 +196,7 @@ def main() -> None:
         model_name=name, model_dir=out_dir / "fold_models", fast=args.fast,
         vars=args.vars, folds=args.folds,
     )
+    oof = add_precip_point(oof)
     oof_path = out_dir / f"oof_{name}.parquet"
     oof.to_parquet(oof_path)
     print(f"   -> {len(oof):,} OOF rows  ({time.time() - t0:.0f}s)  saved to {oof_path}")

@@ -21,22 +21,29 @@ setting in downscaling/config.py (or via command-line flags):
 
 DAILY VALUE DERIVATION
 -----------------------
-For temperature and relative humidity:
-  The p50 (median) prediction is used directly as the daily best estimate.
-  (p10 and p90 are retained in the source Zarr for uncertainty quantification
-  but are not written to the daily values output.)
+Every variable takes the estimate chosen on 7 Dec 2026 from the 15-fold
+comparison with CERRA (AGENTS.md §12):
 
-For wind and gust:
-  The modelled mean (wind_mean, gust_mean, L2 loss) is used rather than p50:
-  p50 from a quantile-regression model can show step-changes near coastlines.
+For tmean, RH, wind and gust:
+  The p50 (median) prediction, which is what daily absolute error rewards.
+  (p10 and p90 stay in the source Zarr for uncertainty but are not written
+  here.)
+
+For tmin and tmax:
+  tmin_rec_p50 / tmax_rec_p50, rebuilt from the mean, the diurnal range and the
+  skew (predict.reconstruct_extremes), so tmin ≤ tmean ≤ tmax by construction.
+  Older stores without them fall back to the clamped tmin_p50 / tmax_p50.
 
 For precipitation:
-  The default is predict.py's production estimate precip_best_eqm, the blend
-  0.6 · QM_seasonal(CERRA → obs) + 0.4 · (occurrence × Gamma mean) (AGENTS.md §7).
-  Days where it is missing stay NaN: writing 0 would turn missing rain into
-  dry days.
+  precip_point, the median of the calibrated predictive distribution. It is a
+  point estimate: it rains on fewer days and has no extremes, so annual
+  totals, wet-day counts and extremes must come from the realisations store
+  (config.DELOS_PRECIP_REALISATIONS_PATH). Days where it is missing stay NaN:
+  writing 0 would turn missing rain into dry days.
 
-  When precip_best_eqm is absent, the fallback is the hurdle estimate.
+  Stores without precip_point fall back to the former blend precip_best_eqm
+  (0.6 · QM_seasonal(CERRA → obs) + 0.4 · occurrence × Gamma mean), then to
+  the hurdle estimate.
   The two-part model produces:
     - precip_occurrence_prob  : P(wet day)    — unconditional probability
     - precip_p50, precip_p90  : conditional quantiles (wet days only)
@@ -109,44 +116,51 @@ _VALID_MODES = {"daily", "plots", "both"}
 # Daily-value derivation: source quantile variable → output variable metadata
 # ---------------------------------------------------------------------------
 # Each entry maps the desired output column name to:
-#   source     : the Zarr variable to read from the quantile store
 #   units      : CF-standard units string
 #   long_name  : human-readable description for Zarr attribute
+#   source     : the Zarr variable(s) to read, the first present wins
+#                (tmin/tmax: the extremes rebuilt from mean, range and skew;
+#                stores written before 4 Dec 2026 only have the clamped p50)
 _DAILY_VALUE_DEFINITIONS = {
     "tmean_c": {
-        "source":    "tmean_p50",
+        "source":    ("tmean_p50",),
         "units":     "deg C",
         "long_name": "daily mean temperature",
     },
     "tmin_c": {
-        "source":    "tmin_p50",
+        "source":    ("tmin_rec_p50", "tmin_p50"),
         "units":     "deg C",
         "long_name": "daily minimum temperature",
     },
     "tmax_c": {
-        "source":    "tmax_p50",
+        "source":    ("tmax_rec_p50", "tmax_p50"),
         "units":     "deg C",
         "long_name": "daily maximum temperature",
     },
     "rh_pct": {
-        "source":    "rh_p50",
+        "source":    ("rh_p50",),
         "units":     "%",
         "long_name": "daily relative humidity",
     },
     "wind_ms": {
-        "source":    "wind_mean",
+        "source":    ("wind_p50",),
         "units":     "m/s",
-        "long_name": "daily mean wind speed",
+        "long_name": "daily mean wind speed (median estimate)",
     },
     "gust_ms": {
-        "source":    "gust_mean",
+        "source":    ("gust_p50",),
         "units":     "m/s",
-        "long_name": "daily mean wind gust",
+        "long_name": "daily wind gust (median estimate)",
     },
 }
 
 _PRECIP_UNITS = "mm"
 # long_name and definition of precip_mm, by the source actually used
+_PRECIP_FROM_POINT = (
+    "daily precipitation point estimate: median of the calibrated predictive distribution "
+    "(precip_point); use the realisations for totals, wet-day frequency and extremes",
+    "precip_point = median of the out-of-fold-calibrated hurdle distribution (AGENTS.md section 7)",
+)
 _PRECIP_FROM_BLEND = (
     "daily precipitation: blend of seasonal quantile-mapped CERRA and the "
     "occurrence x Gamma-mean model (precip_best_eqm)",
@@ -285,8 +299,8 @@ def write_daily_values(source: zarr.Group, output_path: Path) -> zarr.Group:
     Convert the quantile Zarr produced by predict.py into a daily-values Zarr.
 
     Reads coordinate arrays (time, lat, lon, elevation_m) and each variable
-    from _DAILY_VALUE_DEFINITIONS, then computes precipitation via the
-    production blend precip_best_eqm (or the two-part gamma fallback).
+    from _DAILY_VALUE_DEFINITIONS, then precipitation from precip_point (or the
+    blend, or the two-part gamma fallback).
 
     The output Zarr uses predict.py's compression and chunking.
 
@@ -325,22 +339,28 @@ def write_daily_values(source: zarr.Group, output_path: Path) -> zarr.Group:
 
     # --- Standard variables (median or mean of quantile predictions) ---------
     for output_name, definition in _DAILY_VALUE_DEFINITIONS.items():
-        source_name = definition["source"]
-        require_array(source, source_name)
-        data = source[source_name][:].astype("float32", copy=False)
+        present = [name for name in definition["source"] if name in source]
+        if not present:
+            raise KeyError(f"Required Zarr array is missing: {' or '.join(definition['source'])}")
+        data = source[present[0]][:].astype("float32", copy=False)
         create_2d_dataset(daily, output_name, data, data_chunks)
         daily[output_name].attrs.update({
             "units":               definition["units"],
             "long_name":           definition["long_name"],
+            "source":              present[0],
             "_ARRAY_DIMENSIONS":   ["time", "point"],
         })
 
     # --- Precipitation: final daily total ------------------------------------
-    # Prefer the production blend (precip_best_eqm) written by predict.py — it
-    # restores the annual totals and extremes that the raw two-part model
-    # compresses.  Fall back to the two-part expected value
-    # E[P] = P(wet) × E[P | wet] when the blend is not present in the source.
-    if "precip_best_eqm" in source:
+    # The production point product precip_point (the predictive median, the
+    # best daily estimate under absolute error, AGENTS.md §7). Totals,
+    # frequencies and extremes come from the separate realisations store, not
+    # from this series. Stores without precip_point fall back to the former
+    # blend precip_best_eqm, then to the two-part expected value.
+    if "precip_point" in source:
+        precip = np.asarray(source["precip_point"][:], dtype="float32")
+        long_name, precip_def = _PRECIP_FROM_POINT
+    elif "precip_best_eqm" in source:
         precip = np.asarray(source["precip_best_eqm"][:], dtype="float32")
         long_name, precip_def = _PRECIP_FROM_BLEND
     else:

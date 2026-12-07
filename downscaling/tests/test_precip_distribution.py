@@ -175,6 +175,52 @@ def test_level_map_recalibrates_overdispersed_wet_quantiles():
     assert raw.max() / raw.min() > 1.5                       # it was miscalibrated before
 
 
+def _calibration_rows(n=30_000, seed=11):
+    rng = np.random.default_rng(seed)
+    p = rng.uniform(0.1, 0.9, n)
+    wq = rng.gamma(2.0, 2.0, n)[:, None] * np.array([0.3, 1.0, 2.5, 3.2, 5.0])[None, :] + 0.2
+    # observations from a sharper occurrence than the raw p says: the map must correct it
+    y = pdist.quantile(np.clip(1.3 * p - 0.1, 0, 1), wq, rng.uniform(size=(n, 1)),
+                       pdist.TailParams(xi=0.1, scale=0.5))[:, 0]
+    groups, days = np.repeat(np.arange(30), n // 30), np.tile(np.arange(n // 30), 30)
+    return p, wq, y, groups, days
+
+
+def test_calibration_occurrence_map_is_the_isotonic_regression():
+    from sklearn.isotonic import IsotonicRegression
+    p, wq, y, groups, days = _calibration_rows()
+    cal = pdist.fit_calibration(p, wq, y, groups, days)
+    iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(p, (y > pdist.WET_THRESHOLD_MM) * 1.0)
+    new = np.r_[0.0, np.linspace(0.05, 0.95, 50), 1.0]
+    np.testing.assert_allclose(pdist.occurrence(cal, new), iso.predict(new), atol=1e-12)
+
+
+def test_calibration_round_trips_through_json():
+    import json
+    p, wq, y, groups, days = _calibration_rows()
+    cal = pdist.fit_calibration(p, wq, y, groups, days)
+    back = pdist.calibration_from_dict(json.loads(json.dumps(pdist.calibration_to_dict(cal))))
+    np.testing.assert_array_equal(pdist.point(back, p, wq), pdist.point(cal, p, wq))
+    assert back.phi == cal.phi and back.tail == cal.tail
+
+
+def test_point_is_the_median_of_the_calibrated_distribution():
+    p, wq, y, groups, days = _calibration_rows()
+    cal = pdist.fit_calibration(p, wq, y, groups, days)
+    expected = pdist.median(pdist.occurrence(cal, p), wq, cal.tail, cal.level_map)
+    np.testing.assert_array_equal(pdist.point(cal, p, wq), expected)
+
+
+def test_realisations_do_not_depend_on_the_row_chunking(monkeypatch):
+    dates = np.tile(np.arange(300), 4)
+    p, wq = _rows(n=1200, p=0.6)
+    tail = pdist.TailParams(xi=0.1, scale=0.5)
+    whole = pdist.sample(p, wq, tail, n_real=3, phi=0.4, day_index=dates, groups=np.zeros(1200, int), seed=2)
+    monkeypatch.setattr(pdist, "_SAMPLE_CHUNK_ROWS", 7)
+    chunked = pdist.sample(p, wq, tail, n_real=3, phi=0.4, day_index=dates, groups=np.zeros(1200, int), seed=2)
+    np.testing.assert_array_equal(whole, chunked)
+
+
 def test_level_map_keeps_quantile_and_cdf_inverse():
     p, wq = _rows(n=3, p=0.7)
     tail = pdist.TailParams(xi=0.2, scale=0.4)

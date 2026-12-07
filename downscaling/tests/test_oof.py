@@ -408,3 +408,54 @@ def test_predict_rows_rejects_rows_without_a_membership():
                                index=pd.Index(["0", "1"], name="id"))
     with pytest.raises(ValueError, match="membership"):
         predict_rows(feat, memberships, models)
+
+
+# ---------------------------------------------------------------------------
+# precip_point: the calibration of each held-out fold comes from the other folds
+# ---------------------------------------------------------------------------
+
+def _precip_oof(folds=(0.0, 1.0, 2.0), stations_per_fold=4, n_days=2000, seed=0):
+    from downscaling import precip_distribution as pdist
+    rng = np.random.default_rng(seed)
+    frames = []
+    for f in folds:
+        for s in range(stations_per_fold):
+            p = rng.uniform(0.1, 0.9, n_days)
+            wq = rng.gamma(2.0, 2.0, n_days)[:, None] * np.array([0.3, 1.0, 2.5, 3.2, 5.0]) + 0.2
+            y = pdist.quantile(p, wq, rng.uniform(size=(n_days, 1)), pdist.TailParams(0.1, 0.5))[:, 0]
+            frame = pd.DataFrame(wq, columns=list(pdist.WET_COLUMNS))
+            frame.insert(0, "station_id", f"f{f:g}s{s}")
+            frame.insert(1, "date", pd.date_range("1985-01-01", periods=n_days))
+            frame["spatial_fold"], frame["obs_prcp_mm"], frame["precip_occ_prob"] = f, y, p
+            frames.append(frame)
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_add_precip_point_scores_each_fold_with_a_calibration_from_the_other_folds():
+    from downscaling import precip_distribution as pdist
+    from downscaling.oof import add_precip_point, fit_precip_calibration
+    oof = _precip_oof()
+    out = add_precip_point(oof)
+    held = oof["spatial_fold"] == 1.0
+    cal = fit_precip_calibration(oof[~held])
+    np.testing.assert_allclose(
+        out.loc[held, "precip_point"],
+        pdist.point(cal, oof.loc[held, "precip_occ_prob"], oof.loc[held, list(pdist.WET_COLUMNS)].to_numpy()),
+        rtol=1e-6)
+
+
+def test_add_precip_point_never_uses_the_held_out_observations():
+    from downscaling.oof import add_precip_point
+    oof = _precip_oof()
+    changed = oof.copy()
+    held = changed["spatial_fold"] == 0.0
+    changed.loc[held, "obs_prcp_mm"] *= 2.0                   # fold 0's own observations
+    before, after = add_precip_point(oof), add_precip_point(changed)
+    np.testing.assert_array_equal(before.loc[held, "precip_point"], after.loc[held, "precip_point"])
+    assert not np.array_equal(before.loc[~held, "precip_point"], after.loc[~held, "precip_point"])
+
+
+def test_add_precip_point_needs_two_folds():
+    from downscaling.oof import add_precip_point
+    oof = _precip_oof(folds=(3.0,))
+    assert "precip_point" not in add_precip_point(oof).columns

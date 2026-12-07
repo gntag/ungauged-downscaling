@@ -37,7 +37,9 @@ INPUT
 OUTPUT
 ------
   Zarr store: time (int64 ns), lon, lat, elevation_m, and one (time × point)
-  float32 array per predicted quantity, plus precip_best_eqm (AGENTS.md §7).
+  float32 array per predicted quantity, plus precip_best_eqm and, given the
+  out-of-fold precipitation calibration, precip_point (AGENTS.md §7).
+  Optionally a second store of precipitation realisations (time × point × member).
 """
 from __future__ import annotations
 
@@ -49,6 +51,7 @@ import pandas as pd
 import zarr
 from numcodecs import Blosc
 
+from downscaling import precip_distribution as pdist
 from downscaling.bias_correct import blended_precip_eqm, fit_seasonal_precip_transfers
 from downscaling.config import (
     GEO_FEATURES,
@@ -80,7 +83,8 @@ from downscaling.train import (
 # Zarr layout shared by every store this project writes (time x point chunks).
 ZARR_CHUNKS     = (365, 50)
 ZARR_COMPRESSOR = Blosc(cname="zstd", clevel=5)
-
+# Fixed, so a production rerun reproduces its realisations.
+_REALISATION_SEED = 0
 
 
 def predict_delos(
@@ -92,6 +96,9 @@ def predict_delos(
     donor_obs: np.ndarray | None = None,
     donor_cerra: np.ndarray | None = None,
     donor_doy: np.ndarray | None = None,
+    precip_calibration: pdist.Calibration | None = None,
+    realisations_path: Path | None = None,
+    n_realisations: int = 50,
 ) -> None:
     """
     Run all trained zone models over the Delos feature matrix and write the
@@ -114,6 +121,15 @@ def predict_delos(
                          rows) — the QM(CERRA→obs) transfer input, in mm
                          (CERRA tp is kg m⁻², i.e. mm, like the observations).
     donor_doy          : Optional (m,) day-of-year for each donor_obs sample.
+    precip_calibration : Optional out-of-fold calibration of the precipitation
+                         distribution (oof.fit_precip_calibration). With it the
+                         store gains precip_point, the production point
+                         precipitation (AGENTS.md §7).
+    realisations_path  : With a calibration, also write n_realisations
+                         precipitation realisations (time × point × member,
+                         float32) to this separate Zarr store. Every point
+                         shares each day's random level, so the members keep
+                         the island's spatial coherence.
     """
     models = load_models(model_dir)
 
@@ -151,6 +167,19 @@ def predict_delos(
                             donor_obs, donor_cerra, donor_doy)
     delos_coords = (delos_geo.drop_duplicates("id").set_index("id")
                     .loc[point_ids, ["lon", "lat", "elevation_m"]])
+
+    if precip_calibration is not None:
+        p_raw = preds["precip_occ_prob"].to_numpy()
+        wet_q = preds[list(pdist.WET_COLUMNS)].to_numpy()
+        data_vars["precip_point"] = (pdist.point(precip_calibration, p_raw, wet_q)
+                                     .reshape(n_times, n_points).astype(np.float32))
+        if realisations_path is not None:
+            members = pdist.realisations(
+                precip_calibration, p_raw, wet_q, n_realisations,
+                day_index=np.repeat(np.arange(n_times), n_points),   # rows are (date, point)
+                groups=np.zeros(len(p_raw), dtype=int), seed=_REALISATION_SEED)
+            _write_realisations(members.reshape(n_times, n_points, n_realisations),
+                                dates, delos_coords, precip_calibration, realisations_path)
     _write_zarr(data_vars, dates, delos_coords, output_path)
 
 
@@ -430,20 +459,7 @@ def _write_zarr(
     """Write coordinate arrays and all predicted variables to a new Zarr store."""
     n_times  = len(dates)
     n_points = len(delos_coords)
-
-    store = zarr.open(str(output_path), mode="w")
-
-    # as_unit("ns"): .asi8 returns the index's own resolution, which pandas may
-    # hold as µs; the attribute below promises nanoseconds.
-    store.create_dataset("time", data=dates.as_unit("ns").asi8, dtype="int64",
-                         chunks=(min(n_times, ZARR_CHUNKS[0]),),
-                         compressor=ZARR_COMPRESSOR)
-    store["time"].attrs["units"] = "nanoseconds since 1970-01-01"
-
-    store.create_dataset("lon", data=delos_coords["lon"].values.astype("float64"), dtype="float64")
-    store.create_dataset("lat", data=delos_coords["lat"].values.astype("float64"), dtype="float64")
-    store.create_dataset("elevation_m", data=delos_coords["elevation_m"].values.astype("float32"),
-                         dtype="float32")
+    store = _open_with_coords(output_path, dates, delos_coords)
 
     chunk_t = min(n_times,  ZARR_CHUNKS[0])
     chunk_p = min(n_points, ZARR_CHUNKS[1])
@@ -457,7 +473,9 @@ def _write_zarr(
         "precip_p95":         "conditional precipitation p95 — wet days only (upper-tail band)",
         "precip_p99":         "conditional precipitation p99 — wet days only (upper-tail band)",
         "precip_best":        "amount source occ_prob x precip_mean (Hurdle E[Y]); blended into precip_best_eqm",
-        "precip_best_eqm":    "final daily precipitation: blend of QM(CERRA->obs) and precip_best",
+        "precip_best_eqm":    "former production blend of QM(CERRA->obs) and precip_best, kept for comparison",
+        "precip_point":       "daily precipitation point estimate: median of the calibrated predictive "
+                              "distribution",
     }
 
     for name, arr in data_vars.items():
@@ -466,3 +484,40 @@ def _write_zarr(
                                   compressor=ZARR_COMPRESSOR)
         if name in _LONG_NAMES:
             ds.attrs["long_name"] = _LONG_NAMES[name]
+
+
+def _write_realisations(
+    members: np.ndarray,
+    dates: pd.DatetimeIndex,
+    delos_coords: pd.DataFrame,
+    calibration: pdist.Calibration,
+    output_path: Path,
+) -> None:
+    """Write (time × point × member) precipitation realisations to a new Zarr store."""
+    store = _open_with_coords(output_path, dates, delos_coords)
+    chunks = (min(len(dates), ZARR_CHUNKS[0]), min(len(delos_coords), ZARR_CHUNKS[1]), members.shape[2])
+    ds = store.create_dataset("precip", data=members, dtype="float32", chunks=chunks,
+                              compressor=ZARR_COMPRESSOR)
+    ds.attrs.update({
+        "units": "mm",
+        "long_name": "daily precipitation realisations from the calibrated predictive distribution",
+        "_ARRAY_DIMENSIONS": ["time", "point", "member"],
+    })
+    store.attrs.update({"seed": _REALISATION_SEED, "tail_xi": calibration.tail.xi,
+                        "tail_scale": calibration.tail.scale, "phi": calibration.phi})
+
+
+def _open_with_coords(output_path: Path, dates: pd.DatetimeIndex, delos_coords: pd.DataFrame) -> zarr.Group:
+    """A new Zarr store holding the time, lon, lat and elevation_m coordinates."""
+    store = zarr.open(str(output_path), mode="w")
+    # as_unit("ns"): .asi8 returns the index's own resolution, which pandas may
+    # hold as µs; the attribute below promises nanoseconds.
+    store.create_dataset("time", data=dates.as_unit("ns").asi8, dtype="int64",
+                         chunks=(min(len(dates), ZARR_CHUNKS[0]),),
+                         compressor=ZARR_COMPRESSOR)
+    store["time"].attrs["units"] = "nanoseconds since 1970-01-01"
+    store.create_dataset("lon", data=delos_coords["lon"].values.astype("float64"), dtype="float64")
+    store.create_dataset("lat", data=delos_coords["lat"].values.astype("float64"), dtype="float64")
+    store.create_dataset("elevation_m", data=delos_coords["elevation_m"].values.astype("float32"),
+                         dtype="float32")
+    return store

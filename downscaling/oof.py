@@ -22,8 +22,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
+from downscaling import precip_distribution as pdist
 from downscaling.bias_correct import blended_precip_eqm, fit_seasonal_precip_transfers
 from downscaling.config import (
     EARLY_STOPPING_PATIENCE,
@@ -164,6 +166,49 @@ def add_precip_eqm(
         alpha=PRECIP_EQM_BLEND,
         transfers=transfers,
     )
+    return out
+
+
+_PRECIP_FIT_COLUMNS = ["obs_prcp_mm", "precip_occ_prob", *pdist.WET_COLUMNS]
+
+
+def fit_precip_calibration(oof: pd.DataFrame) -> pdist.Calibration:
+    """
+    The precipitation calibration (precip_distribution.fit_calibration) fitted
+    on OOF rows (station_id, date, obs_prcp_mm, precip_occ_prob and the wet-day
+    quantiles); rows missing any of them are left out.
+    """
+    rows = oof.dropna(subset=_PRECIP_FIT_COLUMNS)
+    days = (pd.to_datetime(rows["date"]) - pd.Timestamp("1970-01-01")).dt.days.to_numpy()
+    return pdist.fit_calibration(
+        rows["precip_occ_prob"].to_numpy(), rows[list(pdist.WET_COLUMNS)].to_numpy(),
+        rows["obs_prcp_mm"].to_numpy(), pd.factorize(rows["station_id"])[0], days)
+
+
+def add_precip_point(oof: pd.DataFrame) -> pd.DataFrame:
+    """
+    Add ``precip_point``, the production point precipitation (the predictive
+    median, AGENTS.md §7), to OOF rows. The calibration that scores fold k is
+    fitted on the other folds' rows only, so no held-out observation shapes
+    its own estimate. Needs at least two folds; with fewer the rows come back
+    unchanged, with a message.
+    """
+    if not set(_PRECIP_FIT_COLUMNS) <= set(oof.columns):
+        return oof
+    folds = sorted(oof["spatial_fold"].dropna().unique())
+    if len(folds) < 2:
+        print(f"   precip_point needs at least two folds to fit its calibration; found {len(folds)}")
+        return oof
+    out = oof.copy()
+    out["precip_point"] = np.nan
+    has_input = oof[["precip_occ_prob", *pdist.WET_COLUMNS]].notna().all(axis=1)
+    for k in folds:
+        cal = fit_precip_calibration(oof[oof["spatial_fold"] != k])
+        rows = has_input & (oof["spatial_fold"] == k)
+        out.loc[rows, "precip_point"] = pdist.point(
+            cal, oof.loc[rows, "precip_occ_prob"].to_numpy(),
+            oof.loc[rows, list(pdist.WET_COLUMNS)].to_numpy())
+    out["precip_point"] = out["precip_point"].astype(np.float32)
     return out
 
 

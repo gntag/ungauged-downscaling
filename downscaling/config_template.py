@@ -440,6 +440,19 @@ PRECIP_EQM_MIN_WET     = 30     # min wet donor days in a window before all-seas
 # Validated sweep (env LOOCV): 0.6 → R² 0.17, totals 94%, CSI20 0.159, CSI50 0.052
 # (beats the model-only baseline on every metric).  0.4 favours R², 0.7 favours totals.
 PRECIP_EQM_BLEND       = 0.6
+# The blend is no longer the production estimate: since 7 Dec 2026 the daily
+# product is precip_point, the median of the calibrated predictive distribution,
+# and a set of realisations carries the frequency and extremes (AGENTS.md §7).
+
+# The calibration of the predictive distribution (occurrence map, GPD tail, wet
+# level map, AR(1) phi) is fitted on the Step 2 out-of-fold predictions of the
+# production model specification: the oof_<name>.parquet of a full 15-fold run.
+PRECIP_CALIBRATION_OOF = STATION_ARCHIVE_DIR / "derived" / "step2_candidates" / "combined_es3_5277c23" \
+    / "oof_combined_es3_5277c23.parquet"
+# Daily precipitation realisations at Delos (time x point x member, ~0.8 GB for
+# 50 members): point this at a data drive when OUT_DIR's drive is small.
+DELOS_PRECIP_REALISATIONS_PATH = OUT_DIR / "delos_precip_realisations.zarr"
+PRECIP_N_REALISATIONS = 50
 
 # Additional quantile levels trained for precipitation (beyond p10/p50/p90).
 # p95 and p99 provide higher-tail uncertainty bands in the output Zarr.

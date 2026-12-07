@@ -37,7 +37,14 @@ group (a station, or the whole Delos grid, so every point shares each day's
 level), after Vandeskog et al. (2026). Its lag-1 correlation phi is chosen so
 that consecutive wet days occur as often as observed (fit_phi).
 
-Pure NumPy/SciPy; no pandas, no I/O.
+Calibration (fit_calibration) bundles everything fitted on out-of-fold rows:
+an isotonic map of the occurrence probability, the tail, the level map and
+phi. ``point`` and ``realisations`` apply it to raw model output; this is what
+production (predict.predict_delos) and cross-validation (oof.add_precip_point)
+both call.
+
+NumPy/SciPy, plus scikit-learn's isotonic regression for the occurrence map;
+no pandas, no I/O.
 """
 from __future__ import annotations
 
@@ -45,16 +52,19 @@ from typing import NamedTuple
 
 import numpy as np
 from scipy import signal, stats
+from sklearn.isotonic import IsotonicRegression
 
 from downscaling.config import EXTRA_QUANTILES, PRECIP_OCCURRENCE_MM, QUANTILES
 
 WET_THRESHOLD_MM = PRECIP_OCCURRENCE_MM
 # The wet-day quantile models train.py fits, in this order (precip_p10 … precip_p99).
 WET_LEVELS = tuple(sorted(QUANTILES + EXTRA_QUANTILES))
+WET_COLUMNS = tuple(f"precip_p{round(q * 100)}" for q in WET_LEVELS)
 _KNOT_LEVELS = np.array((0.0,) + WET_LEVELS)
 _TAIL_LEVEL = WET_LEVELS[-1]
 _TAIL_SCALE_KNOT = WET_LEVELS.index(0.95) + 1      # σ is relative to q95 (index in the knot table)
 _MIN_TAIL_EXCEEDANCES = 50
+_SAMPLE_CHUNK_ROWS = 200_000
 
 
 class TailParams(NamedTuple):
@@ -281,6 +291,72 @@ def sample(
         drive = eps * innovation
         drive[0] = eps[0]                      # start the chain at its stationary N(0, 1)
         z = signal.lfilter([1.0], [1.0, -phi], drive, axis=0)
-        u = stats.norm.cdf(z[days - d0])
-        out[rows] = quantile(p_wet[rows], wet_q[rows], u, tail, level_map)
+        # In row chunks: a whole grid at once would need several GB of float64 levels.
+        for start in range(0, len(rows), _SAMPLE_CHUNK_ROWS):
+            sub = rows[start:start + _SAMPLE_CHUNK_ROWS]
+            u = stats.norm.cdf(z[day_index[sub] - d0])
+            out[sub] = quantile(p_wet[sub], wet_q[sub], u, tail, level_map)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Calibration: fitted once on out-of-fold rows, applied to raw model output
+# ---------------------------------------------------------------------------
+
+class Calibration(NamedTuple):
+    """The out-of-fold fit that turns raw hurdle output into the calibrated
+    distribution: the occurrence map (isotonic, piecewise linear through
+    (occ_x, occ_y)), the GPD tail, the wet-level map and the AR(1) phi."""
+    occ_x: np.ndarray
+    occ_y: np.ndarray
+    tail: TailParams
+    level_map: LevelMap
+    phi: float
+
+
+def fit_calibration(p_raw, wet_q, y, groups, day_index) -> Calibration:
+    """
+    Fit the calibration on rows that carry an observation: raw occurrence
+    probability p_raw, wet-day quantiles wet_q, observed y (mm), and for phi
+    each row's group (station) and day number (consecutive days differ by 1).
+    """
+    p_raw = np.clip(np.asarray(p_raw, dtype=np.float64), 0.0, 1.0)
+    y = np.asarray(y, dtype=np.float64)
+    wet = y > WET_THRESHOLD_MM
+    iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(p_raw, wet.astype(float))
+    occ_x, occ_y = np.asarray(iso.X_thresholds_, float), np.asarray(iso.y_thresholds_, float)
+    p = np.interp(p_raw, occ_x, occ_y)
+    tail = fit_tail(wet_q, y)
+    return Calibration(occ_x, occ_y, tail, fit_level_map(p, wet_q, y, tail),
+                       fit_phi(p, wet, groups, day_index))
+
+
+def occurrence(cal: Calibration, p_raw) -> np.ndarray:
+    """The calibrated occurrence probability of raw model probabilities."""
+    return np.interp(np.clip(np.asarray(p_raw, dtype=np.float64), 0.0, 1.0), cal.occ_x, cal.occ_y)
+
+
+def point(cal: Calibration, p_raw, wet_q) -> np.ndarray:
+    """The point product: the predictive median of the calibrated distribution."""
+    return median(occurrence(cal, p_raw), wet_q, cal.tail, cal.level_map)
+
+
+def realisations(cal: Calibration, p_raw, wet_q, n_real: int, day_index, groups, seed: int) -> np.ndarray:
+    """``sample`` from the calibrated distribution, with the calibration's phi."""
+    return sample(occurrence(cal, p_raw), wet_q, cal.tail, n_real, cal.phi, day_index, groups, seed,
+                  cal.level_map)
+
+
+def calibration_to_dict(cal: Calibration) -> dict:
+    """A JSON-ready dict of the calibration (calibration_from_dict inverts it)."""
+    return {"occ_x": cal.occ_x.tolist(), "occ_y": cal.occ_y.tolist(),
+            "tail_xi": cal.tail.xi, "tail_scale": cal.tail.scale,
+            "level_nominal": cal.level_map.nominal.tolist(),
+            "level_corrected": cal.level_map.corrected.tolist(), "phi": cal.phi}
+
+
+def calibration_from_dict(d: dict) -> Calibration:
+    return Calibration(np.asarray(d["occ_x"], float), np.asarray(d["occ_y"], float),
+                       TailParams(float(d["tail_xi"]), float(d["tail_scale"])),
+                       LevelMap(np.asarray(d["level_nominal"], float), np.asarray(d["level_corrected"], float)),
+                       float(d["phi"]))
