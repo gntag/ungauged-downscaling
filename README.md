@@ -321,9 +321,10 @@ processed. Logs go to `projections/logs/`.
 
 ### 5. Impacts (`impacts/`, beta)
 
-> Do not run `damage_postprocessing` on the 7 December 2026 reference yet: it
-> reads the daily point precipitation, and recession needs realistic totals. It
-> must first be moved to the realisations.
+`damage_postprocessing` takes precipitation from the 50 realisations, not from
+the daily point series: recession and freeze-thaw are computed per realisation
+and stored as the mean plus every member. Do not run the CORDEX one until the
+projections are re-run (AGENTS.md §15).
 
 ```bash
 python -m impacts.damage_postprocessing          # from the historical reference
@@ -376,7 +377,8 @@ tmax = z["tmax_c"][:]          # (n_days, 516)
 (bias-corrected; each variable records the reference it was fitted against) and
 `ba_<var>.csv` (ensemble means for 1985–2005, 2041–60, 2061–80 and 2081–2100).
 
-**Impact indices** are written as `delos_damage_indices.zarr` (reference) and
+**Impact indices** are written as `delos_damage_indices.zarr` (reference; the
+precipitation-dependent indices also per realisation, `<name>_members`) and
 `{model}_damage_{scenario}.nc` (projections): annual values per point.
 
 ---
@@ -458,8 +460,11 @@ material. First results, from the June 2026 reference and before the fixes of
 - salt crystallization (~34 cycles a year) is the dominant natural weathering
   mechanism, and it **declines** under RCP4.5 and RCP8.5 as the region dries.
 
-These numbers are preliminary, unvalidated against any field survey, and must be
-regenerated from the precipitation realisations. See
+These numbers are preliminary and unvalidated against any field survey. On the
+7 December 2026 reference with the precipitation realisations (1985–2005), the
+island means are 5.9 µm of recession a year, 33.1 salt-crystallization cycles and
+0.014 freeze-thaw cycles (all from one frost day, 14 February 2004); the
+projection rows still await the re-run CORDEX branch. See
 [AGENTS.md §14](AGENTS.md#14-damage-functions-beta).
 
 ---

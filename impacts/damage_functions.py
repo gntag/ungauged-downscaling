@@ -110,6 +110,11 @@ INDEX_METADATA: dict[str, tuple[str, str]] = {
         "year-1", "downward crossings of the halite deliquescence RH (75.5 %)"),
 }
 
+# The indices that depend on daily precipitation, and so differ between
+# precipitation realisations (AGENTS.md §7).
+PRECIP_INDICES: tuple[str, ...] = (
+    "recession_mm_per_year", "recession_cumulative_mm", "freeze_thaw_cycles_per_year")
+
 
 # ---------------------------------------------------------------------------
 # Shared annual aggregation

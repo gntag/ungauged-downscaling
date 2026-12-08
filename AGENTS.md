@@ -416,8 +416,8 @@ Y | wet      Q_wet(τ): linear from 0.1 mm through the wet-day quantile models
   member draws its daily level from the AR(1) copula, and every Delos point
   shares each day's level, so a member is a spatially coherent island field.
   They carry the wet-day frequency, totals, spells and extremes, and are the
-  precipitation input for the CORDEX bias correction and the damage indices
-  (still to be wired in, §15).
+  precipitation input of the historical damage indices (§14, since 8 Dec 2026)
+  and, still to be wired in, of the CORDEX bias correction (§15).
 - **Why not a single series.** Quantile mapping or the former blend inflate one
   series to restore the distribution, which costs point skill (Maraun 2013);
   drawing from the predictive distribution does not (Wong et al. 2014). Out of
@@ -1068,15 +1068,41 @@ Material constants:
 
 Scripts (`python -m impacts.<script>`):
 
-- `damage_postprocessing` reads the daily Zarr and writes
+- `damage_postprocessing` reads the daily Zarr and the precipitation
+  realisations (`DELOS_PRECIP_REALISATIONS_PATH`) and writes
   `delos_damage_indices.zarr` (annual and cumulative values per point; units
-  `mm year-1`, `mm`, `year-1`).
+  `mm year-1`, `mm`, `year-1`). Recession and freeze-thaw, which depend on
+  precipitation (`damage_functions.PRECIP_INDICES`), are computed once per
+  realisation: the main arrays hold the member mean and `<name>_members`
+  (year × point × member) every member. The salt count needs only RH. It
+  refuses a daily store whose `precip_mm` is the point product unless the
+  realisations are given, and realisations on other days than the daily store.
 - `damage_postprocessing_cordex` reads `CORDEX_BC_DIR/{model}_bc_{scenario}.nc`
   and writes `{model}_damage_{scenario}.nc`, over complete years only. It reports
   every missing model, and any file without a complete year, and exits non-zero.
 - Both compute through `damage_functions.compute_damage_indices`. A point-year
   with any missing input day is missing for every index, and an unknown
   `DAMAGE_MARBLE` raises.
+
+**Historical indices on the 7 Dec 2026 reference** (run 8 Dec 2026, 50
+precipitation realisations, Naxian marble; 1985–2005 means; range = across the
+516 points):
+
+| | Island mean | Range across points | Spread across realisations |
+|---|---:|---:|---|
+| Recession (µm/yr) | 5.9 | 4.6–7.0 | island mean 5.2–6.5 (5–95 % of members); per point the 5–95 % range is 1.0–1.6 wide |
+| Salt crystallization (cycles/yr) | 33.1 | 31.6–35.2 | none (RH only); island-mean years 25.6–40.2 |
+| Freeze-thaw (cycles/yr) | 0.014 | 0–0.037 | — |
+
+- Every freeze-thaw cycle comes from one day, 14 Feb 2004, when 215 points
+  crossed 0 °C; the realisations rain on it at 62–78 % of members per point.
+  The other 301 points have none.
+- Recession and salt counts are lowest on the Kynthos hill and highest on the
+  low coasts (r with elevation −0.39 and −0.42).
+- Maps (graphisci, editable scripts): `E:\Dilos\production_2026-12-07\figures`,
+  `fig1_damage_indices`, with the reference climate in
+  `fig2_temperature_humidity` and `fig3_wind_precipitation` (precipitation
+  from the realisations).
 
 **Preliminary results** (run on the June 2026 reference and its CORDEX bias
 correction, before the fixes of 28 Nov 2026). Two of those fixes change these
@@ -1111,12 +1137,9 @@ Open questions:
 - Should CO₂ be held at ~420 ppm or follow the RCP pathways?
 - When, if ever, should the indices be blended?
 
-Next step: regenerate on the current reference and the re-run CORDEX branch.
-`damage_postprocessing` reads `precip_mm`, which since 7 Dec 2026 is the point
-product: recession (a function of the precipitation total) and the freeze-thaw
-gate must instead be computed per precipitation realisation and reported as
-mean and spread (§7). Until that is wired in, do not run it on the new
-reference.
+Next step: the CORDEX rows, once the CORDEX branch is re-run against the
+realisations (§13, §15). `damage_postprocessing_cordex` reads the bias-corrected
+CORDEX precipitation, which is a full series, and needs no change.
 
 ---
 
@@ -1124,8 +1147,8 @@ reference.
 
 | Issue | What to do |
 |---|---|
-| **The CORDEX bias correction, its ensemble statistics and the damage indices still rest on the June 2026 reference** (§13, §14). They were deliberately not re-run with the 7 Dec reference. | First wire in the precipitation realisations (next row); then, on the server, `python -m projections.cordex_extract` (it shares the CERRA patch code that changed on 28 Nov), `python -m projections.cordex_bias_correct`, `python -m projections.ba_postprocessing`; then the damage indices. Rewrite §13–§14 from the new outputs. |
-| **The realisations are not yet consumed.** `precip_mm` in the daily Zarr is the point product; anything distributional (CORDEX EQM, recession, freeze-thaw, precipitation maps from post-processing) must read `DELOS_PRECIP_REALISATIONS_PATH`. | CORDEX EQM: pool the realisations within each day-of-year window as the target distribution. Damage: compute per member, report mean and spread. Post-processing maps of annual precipitation and wet days: from the realisations. |
+| **The CORDEX bias correction, its ensemble statistics and the CORDEX damage indices still rest on the June 2026 reference** (§13, §14). They were deliberately not re-run with the 7 Dec reference; the historical damage indices were (8 Dec, §14). | First wire the realisations into the CORDEX EQM (next row); then, on the server, `python -m projections.cordex_extract` (it shares the CERRA patch code that changed on 28 Nov), `python -m projections.cordex_bias_correct`, `python -m projections.ba_postprocessing`; then `impacts.damage_postprocessing_cordex`. Rewrite §13–§14 from the new outputs. |
+| **The CORDEX EQM and the post-processing maps do not read the realisations yet.** `precip_mm` in the daily Zarr is the point product. The historical damage indices read the realisations since 8 Dec 2026. | CORDEX EQM: pool the realisations within each day-of-year window as the target distribution. Post-processing maps of annual precipitation and wet days: from the realisations (the 8 Dec graphisci maps, §14, already are). |
 | **Realisation extremes near Delos run 15–25 % low** (days > 20 / > 50 mm, Rx1day within 150 km, §12.2), and high network-wide. One tail (ξ, scale) serves the whole domain. | Try a tail fitted on Delos-like stations or with a covariate, scored nested by fold on the §12.2 ratios. |
 | **Gust is only on par with CERRA network-wide** (+0.10 m/s, CI includes 0). LightGBM overpredicted the Sicilian agrometeorological network's gust by ≈ 5 m/s in earlier runs (22 masts, fold 13): GSOD reports a gust only on gusty days, the network every day. | A reporting-regime feature, or Step 2B/2C (§16). |
 | **Wind within 150 km of Delos**: the candidate's L2 mean is worse than the baseline's (+0.12 m/s, 10 stations); the production p50 is on par with CERRA. | Watch in Step 2B/2C. |
@@ -1287,6 +1310,7 @@ support here.
 | 2026-12-04 | Plan to beat CERRA (temperature, precipitation) and match it (RH, wind, gust), with no preset gate: the user picks per variable from paired comparisons. `--folds/--vars/--out-dir` for Step 2; development folds 6 8 9 11 12. Residual learning over CERRA with spatially grouped early stopping; diurnal range and skew models with tmin/tmax rebuilt from them (Lange 2019); `precip_distribution.py`; `run_step2_compare.py`. Archive rebuilt with `hurs_dewpoint`; RH trains on it with `rh_definition`. CERRA forecast-stream extremes tested and dropped (§12.4). |
 | 2026-12-05 | Early stopping restricted to the residual models and made the median over three held-out fold sets (5277c23), after single-region stopping cut the precipitation boosters to 7–41 trees. |
 | 2026-12-07 | Full 15-fold runs of the post-fix baseline and of 5277c23 (§12.1–12.2). The user chose 5277c23 for every variable, with tmin/tmax rebuilt, wind and gust p50, and precipitation as the calibrated point product plus 50 realisations (2daaa30). Production rerun with it (§12.3); CORDEX bias correction and damage indices deliberately not re-run. |
+| 2026-12-08 | Historical damage indices read the precipitation realisations (recession and freeze-thaw per member, mean plus members stored) and were regenerated on the 7 Dec reference (§14); graphisci maps of the indices and the reference climate. |
 
 ---
 

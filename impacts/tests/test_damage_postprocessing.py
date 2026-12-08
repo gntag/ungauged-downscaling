@@ -141,6 +141,16 @@ class TestStoreContract:
         out = zarr.open(str(out_path), mode="r")
         assert np.all(out["freeze_thaw_cycles_per_year"][:] == 0.0)
 
+    def test_point_product_without_realisations_raises(self, tmp_path):
+        # precip_mm of the production daily store is a daily median: too few wet
+        # days and no extremes, so it must not drive recession or freeze-thaw.
+        daily_path = tmp_path / "fake_daily.zarr"
+        _write_fake_daily_zarr(daily_path)
+        zarr.open(str(daily_path), mode="r+")["precip_mm"].attrs["definition"] = (
+            "precip_point = median of the out-of-fold-calibrated hurdle distribution")
+        with pytest.raises(ValueError, match="realisations"):
+            compute_and_write(daily_path, tmp_path / "out.zarr", marble="naxian")
+
     def test_units_follow_index_metadata(self, tmp_path):
         from impacts.damage_functions import INDEX_METADATA
         daily_path = tmp_path / "fake_daily.zarr"
@@ -151,3 +161,56 @@ class TestStoreContract:
         for name, (units, long_name) in INDEX_METADATA.items():
             assert out[name].attrs["units"] == units
             assert out[name].attrs["long_name"] == long_name
+
+
+def _write_fake_realisations(path, dates, n_points=3, n_members=4):
+    rng = np.random.default_rng(1)
+    precip = rng.gamma(0.3, 6.0, size=(len(dates), n_points, n_members)).astype("float32")
+    store = zarr.open(str(path), mode="w")
+    store.create_dataset("time", data=dates.asi8, dtype="int64")
+    store.create_dataset("precip", data=precip, chunks=(365, n_points, n_members))
+    return precip
+
+
+class TestRealisations:
+    def test_indices_are_member_means_and_members_are_stored(self, tmp_path):
+        from impacts.damage_functions import PRECIP_INDICES, compute_damage_indices
+        daily_path, real_path = tmp_path / "daily.zarr", tmp_path / "real.zarr"
+        out_path = tmp_path / "damage.zarr"
+        dates, _, tmin_c, tmax_c, rh_pct = _write_fake_daily_zarr(daily_path)
+        precip = _write_fake_realisations(real_path, dates)
+
+        compute_and_write(daily_path, out_path, marble="naxian", realisations_path=real_path)
+        out = zarr.open(str(out_path), mode="r")
+
+        years = dates.year.to_numpy()
+        per_member = [compute_damage_indices(tmin_c, tmax_c, precip[:, :, m], rh_pct, years,
+                                             wet_day_mm=0.1)
+                      for m in range(precip.shape[2])]
+        for name in PRECIP_INDICES:
+            members = np.stack([d[name] for d in per_member], axis=-1)
+            assert out[f"{name}_members"].shape == members.shape
+            assert np.allclose(out[f"{name}_members"][:], members, atol=1e-4)
+            assert np.allclose(out[name][:], members.mean(axis=-1), atol=1e-4)
+        assert np.allclose(out["salt_crystallization_cycles_per_year"][:],
+                           per_member[0]["salt_crystallization_cycles_per_year"])
+        assert out.attrs["precip_source"]["n_members"] == precip.shape[2]
+
+    def test_xarray_opens_member_arrays(self, tmp_path):
+        import xarray as xr
+        daily_path, real_path = tmp_path / "daily.zarr", tmp_path / "real.zarr"
+        dates, *_ = _write_fake_daily_zarr(daily_path)
+        _write_fake_realisations(real_path, dates)
+        compute_and_write(daily_path, tmp_path / "damage.zarr", marble="naxian",
+                          realisations_path=real_path)
+        ds = xr.open_zarr(str(tmp_path / "damage.zarr"), consolidated=False)
+        assert ds["recession_mm_per_year_members"].dims == ("year", "point", "member")
+        ds.close()
+
+    def test_realisations_on_other_days_raise(self, tmp_path):
+        daily_path, real_path = tmp_path / "daily.zarr", tmp_path / "real.zarr"
+        dates, *_ = _write_fake_daily_zarr(daily_path)
+        _write_fake_realisations(real_path, dates + pd.Timedelta(days=1))
+        with pytest.raises(ValueError, match="days"):
+            compute_and_write(daily_path, tmp_path / "damage.zarr", marble="naxian",
+                              realisations_path=real_path)
