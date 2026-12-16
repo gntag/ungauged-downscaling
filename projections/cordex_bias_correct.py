@@ -15,7 +15,8 @@ WHAT THIS SCRIPT DOES
    1985–2005, mapping the CORDEX distribution onto the truth distribution.
 4. Applies those transfer functions to historical + rcp45 + rcp85 scenarios.
 5. Writes bias-corrected NetCDF files: {model}_bc_{scenario}.nc, each variable
-   stamped with bc_reference (the reference Zarr and its modification time).
+   stamped with bc_reference (the reference Zarr and its modification time;
+   for precipitation, the realisations store and its member count).
 
 EMPIRICAL QUANTILE MAPPING (EQM)
 ---------------------------------
@@ -37,6 +38,13 @@ observations:
     1. Compute the wet-day fraction in both obs and model.
     2. Map only wet-day amounts using EQM (dry days are set to 0).
     The wet-day threshold is config.PRECIP_OCCURRENCE_MM (0.1 mm/day, WMO).
+
+  The precipitation truth is the precipitation realisations
+  (config.DELOS_PRECIP_REALISATIONS_PATH, AGENTS.md §7), all members pooled
+  within each DOY window: EQM needs the distribution, and precip_mm of the
+  daily store is the point product (a daily median with too few wet days and
+  no extremes). A reference whose precip_mm is the point product is refused
+  without realisations.
 
 CALENDAR HANDLING
 -----------------
@@ -68,13 +76,15 @@ INPUT / OUTPUT
 --------------
   Input:   {input_dir}/{model}_{scenario}.nc      (from projections.cordex_extract)
   Truth:   delos_downscaled_daily.zarr             (from post_processing_cerra_downscaling.py)
+           delos_precip_realisations.zarr          (precipitation; from the pipeline)
   Output:  {output_dir}/{model}_bc_{scenario}.nc   (default config.CORDEX_BC_DIR)
   Logs:    {log_dir}/{model}_bc.log                (default projections/logs)
 
 CONFIGURATION
 -------------
   CORDEX_ALL_MODELS, CORDEX_HADGEM2_MODELS, CORDEX_OUTPUT_DIR, CORDEX_BC_DIR,
-  POSTPROCESS_DAILY_ZARR, PRECIP_OCCURRENCE_MM, MIN_FREE_GB: config.py
+  POSTPROCESS_DAILY_ZARR, DELOS_PRECIP_REALISATIONS_PATH, PRECIP_OCCURRENCE_MM,
+  MIN_FREE_GB: config.py
 
 Reference: Gudmundsson et al. (2012), HESS 16(9).
 """
@@ -99,10 +109,12 @@ from downscaling.config import (
     CORDEX_BC_DIR,           # where the bias-corrected files go
     CORDEX_HADGEM2_MODELS,   # subset of models using 360-day calendars
     CORDEX_OUTPUT_DIR,       # directory where cordex_extract.py wrote its outputs
+    DELOS_PRECIP_REALISATIONS_PATH,  # the precipitation truth (members pooled)
     MIN_FREE_GB,             # abort if output disk has less than this many GB free
     POSTPROCESS_DAILY_ZARR,  # path to the statistical downscaling truth dataset
     PRECIP_OCCURRENCE_MM,    # wet-day threshold shared across the pipeline
 )
+from downscaling.realisations_store import is_point_product, read_realisations
 from projections.run_log import (
     DEFAULT_LOG_DIR, MissingInput, check_disk, exit_on_failures, log as _log, run_batch,
 )
@@ -187,6 +199,11 @@ def main() -> None:
         help="Path to delos_downscaled_daily.zarr (truth dataset)",
     )
     parser.add_argument(
+        "--realisations", default=str(DELOS_PRECIP_REALISATIONS_PATH),
+        help="Precipitation realisations store (the precipitation truth, members "
+             "pooled; default: config.DELOS_PRECIP_REALISATIONS_PATH)",
+    )
+    parser.add_argument(
         "--output-dir", default=str(CORDEX_BC_DIR),
         help="Output directory (default: config.CORDEX_BC_DIR)",
     )
@@ -209,6 +226,7 @@ def main() -> None:
 
     input_dir  = Path(args.input_dir)
     obs_zarr   = Path(args.obs_zarr)
+    realisations = Path(args.realisations)
     output_dir = Path(args.output_dir)
     log_dir    = Path(args.log_dir)
     models     = [args.model] if args.model else list(CORDEX_ALL_MODELS)
@@ -220,6 +238,7 @@ def main() -> None:
 
     _log("Input dir  : {}".format(input_dir))
     _log("Obs zarr   : {}".format(obs_zarr))
+    _log("Precip     : {}".format(realisations))
     _log("Output dir : {}".format(output_dir))
     _log("Models     : {}".format(models))
     _log("Vars       : {}".format(args.var or "all"))
@@ -228,7 +247,7 @@ def main() -> None:
     def job(model):
         return lambda: _run_model(model=model, input_dir=input_dir, obs_zarr=obs_zarr,
                                   output_dir=output_dir, vars=args.var,
-                                  dry_run=args.dry_run)
+                                  dry_run=args.dry_run, realisations=realisations)
 
     jobs = [(model, f"{model}_bc.log", job(model)) for model in models]
     failures = run_batch(jobs, None if args.dry_run else log_dir)
@@ -246,6 +265,7 @@ def _run_model(
     output_dir: Path,
     dry_run: bool,
     vars: list[str] | None = None,
+    realisations: Path | None = None,
 ) -> None:
     """
     Run the complete EQM pipeline for one CORDEX model:
@@ -269,6 +289,10 @@ def _run_model(
                 untouched, except that a stored tmin/tmax may be clipped to
                 keep tmin <= tmean <= tmax against a re-corrected member.
     dry_run   : If True, validate inputs only and return without writing.
+    realisations : The precipitation realisations store (time × point ×
+                member, on the daily store's days); precipitation is then
+                mapped onto all members pooled. None uses precip_mm of the
+                daily store, which is refused when that is the point product.
 
     A missing input raises MissingInput, which the batch reports as a failure.
     """
@@ -283,6 +307,8 @@ def _run_model(
     for path in [hist_path, *future_paths.values()]:
         if not path.exists():
             raise MissingInput(f"MISSING {path} — skipping model")
+    if realisations is not None and not Path(realisations).exists():
+        raise MissingInput(f"MISSING precipitation realisations {realisations}")
 
     if vars is not None:
         for sc in _ALL_OUTPUT_SCENARIOS:
@@ -301,8 +327,12 @@ def _run_model(
     # The truth is the statistical downscaling output (LightGBM + CERRA),
     # which we treat as ground truth for correcting the coarser CORDEX RCM.
     _log("  Loading truth zarr …")
-    obs_data, obs_doys = _load_obs_zarr(obs_zarr, _HIST_YEARS)
-    reference = _reference_stamp(obs_zarr)
+    obs_data, obs_doys = _load_obs_zarr(obs_zarr, _HIST_YEARS, realisations)
+    references = {var: _reference_stamp(obs_zarr) for var in _VAR_MAP}
+    precip_truth = obs_data.get(_VAR_MAP["precip"][0])
+    if realisations is not None and precip_truth is not None:
+        references["precip"] = (f"{_reference_stamp(realisations)}, "
+                                f"{precip_truth.shape[2]} members pooled")
     n_pts = obs_data[next(iter(obs_data))].shape[1]
     _log(f"  Obs: {obs_data[next(iter(obs_data))].shape[0]} days × {n_pts} points")
 
@@ -357,7 +387,7 @@ def _run_model(
         obs_var, is_precip = _VAR_MAP[var]
         _log(f"  Correcting {var} ({'precip' if is_precip else 'non-precip'}) …")
 
-        obs_arr = obs_data[obs_var]   # (n_obs_days, n_pts) float64
+        obs_arr = obs_data[obs_var]   # (n_obs_days, n_pts[, n_members])
         mdl_arr = mdl_hist[var]       # (n_mdl_days, n_pts) float32
 
         for d in range(1, cal_len + 1):
@@ -373,8 +403,8 @@ def _run_model(
             if not np.any(obs_mask) or not np.any(mdl_mask):
                 continue  # skip DOYs with no data (shouldn't happen in practice)
 
-            obs_win = obs_arr[obs_mask, :]   # (n_obs_window, n_pts)
-            mdl_win = mdl_arr[mdl_mask, :]   # (n_mdl_window, n_pts)
+            obs_win = _pool_members(obs_arr[obs_mask])   # (n_obs_window [× members], n_pts)
+            mdl_win = mdl_arr[mdl_mask, :]               # (n_mdl_window, n_pts)
 
             # Fit the transfer functions across all grid points simultaneously.
             # Returns: model quantiles, obs quantiles, obs mean, model mean,
@@ -445,7 +475,7 @@ def _run_model(
             lon=hist_lon,
             elev=hist_elev,
             calendar=hist_cal,
-            reference=reference,
+            references=references,
         )
 
 
@@ -456,9 +486,15 @@ def _run_model(
 def _load_obs_zarr(
     zarr_path: Path,
     hist_years: Tuple[int, int],
+    realisations: Path | None = None,
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
     """
     Load truth variables from delos_downscaled_daily.zarr for the calibration period.
+
+    With realisations, the precipitation truth is the realisations store's
+    "precip" (time × point × member, float32), which must cover the same days
+    as the daily store. Without it, precip_mm of the daily store is used,
+    which is refused (ValueError) when that is the daily point product.
 
     Time is stored as int64 nanoseconds (pandas convention); converted to
     DatetimeIndex for year filtering.
@@ -469,7 +505,8 @@ def _load_obs_zarr(
 
     Returns
     -------
-    obs_data : dict of {zarr_var_name: (n_days, n_pts) float64 array}
+    obs_data : dict of {zarr_var_name: (n_days, n_pts) float64 array}, and
+               (n_days, n_pts, n_members) float32 for precipitation from realisations
     obs_doys : (n_days,) int array of Gregorian day-of-year values (1..365)
     """
     store   = zarr.open(str(zarr_path), mode="r")
@@ -486,7 +523,25 @@ def _load_obs_zarr(
         if obs_var in store:
             obs_data[obs_var] = store[obs_var][:][year_mask, :].astype(np.float64)
 
+    precip_var = _VAR_MAP["precip"][0]
+    if realisations is not None:
+        members = read_realisations(realisations, time_ns, len(store["lat"]))
+        obs_data[precip_var] = members[year_mask]
+    elif precip_var in store and is_point_product(store[precip_var]):
+        raise ValueError(
+            f"{precip_var} in {zarr_path} is the daily point product (a median with too "
+            f"few wet days and no extremes); pass the precipitation realisations "
+            f"(--realisations, config.DELOS_PRECIP_REALISATIONS_PATH)."
+        )
+
     return obs_data, obs_doys
+
+
+def _pool_members(window: np.ndarray) -> np.ndarray:
+    """A (days, points, members) truth window as (days × members, points); 2-D passes."""
+    if window.ndim == 2:
+        return window
+    return np.moveaxis(window, 2, 1).reshape(-1, window.shape[1])
 
 
 def _load_cordex_nc(
@@ -607,7 +662,7 @@ def _write_corrected_nc(
     lon: np.ndarray,
     elev: np.ndarray,
     calendar: str,
-    reference: str,
+    references: Dict[str, str],
 ) -> None:
     """
     Write bias-corrected arrays to a NetCDF4 file.
@@ -615,7 +670,8 @@ def _write_corrected_nc(
     If the output file already exists (e.g. from a previous run or a --var
     re-run), the function opens it in "r+" mode and updates only the
     variables in 'corrected', preserving all other content. Every written
-    variable records the reference it was fitted against (bc_reference).
+    variable records the reference it was fitted against (bc_reference,
+    from references[var]).
 
     For new files, full metadata is written including bias-correction
     provenance attributes (method, reference, calibration period).
@@ -636,7 +692,7 @@ def _write_corrected_nc(
                 v = ds.variables[var]
             v.units          = _UNITS.get(var, "")
             v.bias_corrected = "1"
-            v.bc_reference   = reference
+            v.bc_reference   = references[var]
             v[:]             = arr
         ds.close()
         _log(f"  Updated {list(corrected.keys())} → {out_path}")
@@ -677,7 +733,7 @@ def _write_corrected_nc(
             )
             v.units          = _UNITS.get(var, "")
             v.bias_corrected = "1"
-            v.bc_reference   = reference
+            v.bc_reference   = references[var]
             v[:]             = arr
 
         ds.close()

@@ -57,6 +57,7 @@ from downscaling.config import (
     PRECIP_OCCURRENCE_MM,
 )
 from downscaling.predict import ZARR_CHUNKS, ZARR_COMPRESSOR
+from downscaling.realisations_store import is_point_product, read_realisations
 
 
 def compute_and_write(
@@ -85,7 +86,7 @@ def compute_and_write(
                 f"Required Zarr array is missing: {name}. "
                 f"{daily_zarr_path} does not look like a delos_downscaled_daily.zarr store."
             )
-    if realisations_path is None and _is_point_product(daily["precip_mm"]):
+    if realisations_path is None and is_point_product(daily["precip_mm"]):
         raise ValueError(
             f"precip_mm in {daily_zarr_path} is the daily point product (a median); "
             "pass the precipitation realisations (config.DELOS_PRECIP_REALISATIONS_PATH)."
@@ -101,7 +102,7 @@ def compute_and_write(
                                          years, unique_years, wet_day_mm=PRECIP_OCCURRENCE_MM)
         precip_source = {"array": "precip_mm", "zarr": str(daily_zarr_path)}
     else:
-        members = _read_realisations(realisations_path, time_ns, tmin_c.shape[1])
+        members = read_realisations(realisations_path, time_ns, tmin_c.shape[1])
         per_member = [compute_damage_indices(tmin_c, tmax_c, members[:, :, m], rh_pct,
                                              years, unique_years, wet_day_mm=PRECIP_OCCURRENCE_MM)
                       for m in range(members.shape[2])]
@@ -125,22 +126,6 @@ def compute_and_write(
         precip_source=precip_source,
     )
     print(f"Wrote damage indices to {output_path}")
-
-
-def _is_point_product(precip_mm) -> bool:
-    return str(precip_mm.attrs.get("definition", "")).startswith("precip_point")
-
-
-def _read_realisations(path: Path, time_ns: np.ndarray, n_points: int) -> np.ndarray:
-    """The realisations as (time, point, member), checked against the daily store's days."""
-    store = zarr.open(str(path), mode="r")
-    if not np.array_equal(store["time"][:], time_ns):
-        raise ValueError(f"The realisations in {path} cover other days than the daily store.")
-    precip = store["precip"][:]
-    if precip.ndim != 3 or precip.shape[1] != n_points:
-        raise ValueError(f"The realisations in {path} have shape {precip.shape}; "
-                         f"expected (time, {n_points}, member).")
-    return precip
 
 
 def _write_zarr(

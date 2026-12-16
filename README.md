@@ -305,9 +305,10 @@ It was designed for a 126-station network; Phase 2 files from before
 
 ### 4. Projections (`projections/`, on the server holding CORDEX)
 
-> Not yet re-run on the 7 December 2026 reference. Before they are, the
-> precipitation bias correction must read the realisations instead of the daily
-> point series ([AGENTS.md §15](AGENTS.md#15-known-defects-and-open-work-7-dec-2026)).
+> Not yet re-run on the 7 December 2026 reference. The precipitation bias
+> correction reads the 50 realisations (`--realisations`, default
+> `DELOS_PRECIP_REALISATIONS_PATH`), so copy that store (~0.8 GB) and the daily
+> Zarr to the server first ([AGENTS.md §13](AGENTS.md#13-projection-branch-cordex-eqm)).
 
 ```bash
 python -m projections.cordex_extract        # CORDEX → the 516 points
@@ -431,7 +432,7 @@ CITATIONS.md                              literature behind the design
   - derived features are defined once and shared by training, prediction and
     validation;
   - CERRA precipitation is already in mm.
-- **Tests:** `pytest -q` from the repository root (431 tests, ~8 minutes;
+- **Tests:** `pytest -q` from the repository root (439 tests, ~8 minutes;
   `pytest.ini` sets the path and the test folders). Tests that need the
   station-archive package, the S2Coast shapefile or local CERRA files skip when
   those are absent.

@@ -8,6 +8,7 @@ import pytest
 import zarr
 
 import projections.cordex_bias_correct as bc
+from conftest import write_realisations
 from downscaling.config import CORDEX_ALL_MODELS, PRECIP_OCCURRENCE_MM
 
 _ALL_VARS = {"tmean", "tmin", "tmax", "rh", "precip", "wind"}
@@ -20,6 +21,14 @@ def _attrs(path):
                 for v in _ALL_VARS if v in ds.variables}, ds.wet_day_threshold_mm
     finally:
         ds.close()
+
+
+def _realisations_for(obs_zarr, tmp_path, **kwargs):
+    """A realisations store on the reference's days."""
+    path = tmp_path / "realisations.zarr"
+    time_ns = zarr.open(str(obs_zarr), mode="r")["time"][:]
+    write_realisations(path, time_ns, **kwargs)
+    return path
 
 
 def _touch_tree(path, when):
@@ -78,6 +87,7 @@ class TestFailures:
         out, logs = tmp_path / "bc", tmp_path / "logs"
         monkeypatch.setattr("sys.argv", [
             "prog", "--input-dir", str(input_dir), "--obs-zarr", str(obs_zarr),
+            "--realisations", str(_realisations_for(obs_zarr, tmp_path)),
             "--output-dir", str(out), "--log-dir", str(logs)])
         with pytest.raises(SystemExit) as exit_info:
             bc.main()
@@ -95,7 +105,9 @@ class TestFailures:
         (input_dir / f"{model}_rcp85.nc").unlink()
         monkeypatch.setattr("sys.argv", [
             "prog", "--model", model, "--input-dir", str(input_dir),
-            "--obs-zarr", str(obs_zarr), "--output-dir", str(tmp_path / "bc"), "--dry-run"])
+            "--obs-zarr", str(obs_zarr),
+            "--realisations", str(_realisations_for(obs_zarr, tmp_path)),
+            "--output-dir", str(tmp_path / "bc"), "--dry-run"])
         with pytest.raises(SystemExit) as exit_info:
             bc.main()
         assert exit_info.value.code == 1
@@ -171,3 +183,57 @@ class TestHadGEM:
         # the reference's mean seasonal cycle is followed (DOY mapped 360 -> 365)
         ref = zarr.open(str(obs_zarr), mode="r")["tmean_c"][:]
         assert abs(np.nanmean(t["tmean"]) - ref.mean()) < 1.5
+
+
+def _make_point_product(obs_zarr, wet_fraction=0.05, seed=11):
+    """Turn the reference's precip_mm into a sparse daily median, labelled as such."""
+    store = zarr.open(str(obs_zarr), mode="r+")
+    rng = np.random.default_rng(seed)
+    shape = store["precip_mm"].shape
+    store["precip_mm"][:] = np.where(rng.random(shape) < wet_fraction, 2.0, 0.0).astype("float32")
+    store["precip_mm"].attrs["definition"] = "precip_point: predictive median"
+
+
+class TestRealisations:
+    def test_precip_takes_the_pooled_realisations_as_its_truth(self, cordex_inputs, tmp_path):
+        model, input_dir, obs_zarr = cordex_inputs
+        _make_point_product(obs_zarr)
+        realisations = _realisations_for(obs_zarr, tmp_path, wet_fraction=0.3)
+        out = tmp_path / "bc"
+        out.mkdir()
+        bc._run_model(model, input_dir, obs_zarr, out, dry_run=False, realisations=realisations)
+
+        precip = _read(out / f"{model}_bc_historical.nc", ["precip"])["precip"]
+        # the wet-day frequency of the realisations (0.3), not of the point product (0.05)
+        assert abs(np.mean(precip > PRECIP_OCCURRENCE_MM) - 0.3) < 0.05
+
+        stamps, _ = _attrs(out / f"{model}_bc_historical.nc")
+        assert str(realisations) in stamps["precip"] and "4 members pooled" in stamps["precip"]
+        assert all(str(obs_zarr) in stamps[v] for v in _ALL_VARS - {"precip"})
+
+    def test_point_product_without_realisations_is_refused(self, cordex_inputs, tmp_path):
+        model, input_dir, obs_zarr = cordex_inputs
+        _make_point_product(obs_zarr)
+        out = tmp_path / "bc"
+        out.mkdir()
+        with pytest.raises(ValueError, match="point product"):
+            bc._run_model(model, input_dir, obs_zarr, out, dry_run=False)
+        assert list(out.iterdir()) == []
+
+    def test_realisations_on_other_days_are_refused(self, cordex_inputs, tmp_path):
+        model, input_dir, obs_zarr = cordex_inputs
+        time_ns = zarr.open(str(obs_zarr), mode="r")["time"][:]
+        realisations = tmp_path / "shifted.zarr"
+        write_realisations(realisations, time_ns + 86_400 * 10**9)
+        out = tmp_path / "bc"
+        out.mkdir()
+        with pytest.raises(ValueError, match="other days"):
+            bc._run_model(model, input_dir, obs_zarr, out, dry_run=False,
+                          realisations=realisations)
+
+    def test_pooling_keeps_each_point_in_its_column(self):
+        window = np.arange(2 * 3 * 4).reshape(2, 3, 4)          # days × points × members
+        pooled = bc._pool_members(window)
+        assert pooled.shape == (8, 3)
+        for p in range(3):
+            assert sorted(pooled[:, p]) == sorted(window[:, p, :].ravel())

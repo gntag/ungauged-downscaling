@@ -116,6 +116,7 @@ The root holds the entry points that build and evaluate the reference. The root
 | `similarity.py` | Soft zone memberships and per-zone donor similarity weights. | `compute_zone_memberships`, `compute_zone_similarity` (`compute_similarity` is legacy, tests only) |
 | `train.py` | The single definition of the derived features, the variable sets and targets (incl. the diurnal range and skew), residual learning over CERRA, spatially grouped early stopping, LightGBM training, and the feature stamp written beside every model set. | `add_derived_features`, `build_training_df`, `train_all`, `inner_validation_splits`, `ALL_VARS`, `RESIDUAL_BASELINE`, `feature_stamp` |
 | `predict.py` | Zone-ensemble prediction with the residual baselines added back, tmin/tmax rebuilt from mean, range and skew, and the physical constraints, shared by production and cross-validation; the precipitation point product and realisations; the former QM blend; Zarr writers. Refuses models whose feature stamp differs from the current features. | `predict_rows`, `reconstruct_extremes`, `apply_constraints`, `load_models`, `predict_delos` |
+| `realisations_store.py` | The one reader of the precipitation realisations store: checks its days against the daily Zarr and its shape; detects a point-product `precip_mm` (§7). Zarr and NumPy only, for the CORDEX server. | `read_realisations`, `is_point_product` |
 | `precip_distribution.py` | The predictive distribution of daily precipitation (dry mass, wet-day quantiles, GPD tail), its out-of-fold calibration (isotonic occurrence map, wet-level map, AR(1) φ), the point product (median), realisations, CRPS and PIT (§7). | `fit_calibration`, `point`, `realisations`, `crps`, `pit`, `calibration_to_dict` |
 | `bias_correct.py` | EQM library: single-point and vectorised grid fit/apply, day-of-year windows, 360→365-day mapping, the complete-year filter, seasonal precipitation QM, the blended precipitation estimator. | `fit_eqm`, `apply_eqm`, `fit_eqm_grid`, `apply_eqm_grid`, `complete_years`, `seasonal_precip_eqm`, `fit_seasonal_precip_transfers`, `blended_precip_eqm` |
 | `maps.py` | Map figures: S2Coast coastline (Natural Earth fallback), grid reconstruction, shared style. | `coastline_segments`, `values_to_grid`, `edges_from_centers`, `apply_map_style` |
@@ -417,7 +418,9 @@ Y | wet      Q_wet(τ): linear from 0.1 mm through the wet-day quantile models
   shares each day's level, so a member is a spatially coherent island field.
   They carry the wet-day frequency, totals, spells and extremes, and are the
   precipitation input of the historical damage indices (§14, since 8 Dec 2026)
-  and, still to be wired in, of the CORDEX bias correction (§15).
+  and the precipitation truth of the CORDEX bias correction (§13, since
+  10 Dec 2026). `downscaling/realisations_store.py` reads them for both and
+  refuses a store on other days than the daily Zarr.
 - **Why not a single series.** Quantile mapping or the former blend inflate one
   series to restore the distribution, which costs point skill (Maraun 2013);
   drawing from the predictive distribution does not (Wong et al. 2014). Out of
@@ -515,7 +518,7 @@ python run_step2_compare.py --baseline <oof> --candidate <oof> --out-dir <dir>  
 python -m downscaling.fold_sizing --folds 5 10 15 20                 # re-derive the fold count
 python -m impacts.damage_postprocessing                              # beta damage indices
 python -m projections.cordex_bias_correct                            # server: EQM of CORDEX
-pytest -q                                                            # 431 tests, ~8 min
+pytest -q                                                            # 439 tests, ~8 min
 ```
 
 - The pipeline first fits the precipitation calibration on
@@ -981,7 +984,14 @@ Two points to watch:
 - **`projections/cordex_bias_correct.py`.** Per model, variable and
   native-calendar day-of-year:
   - EQM with 250 quantiles over a ±15-day window;
-  - the truth is `delos_downscaled_daily.zarr` 1985–2005;
+  - the truth is `delos_downscaled_daily.zarr` 1985–2005, except for
+    precipitation: its truth is the 50 realisations (`--realisations`, default
+    `DELOS_PRECIP_REALISATIONS_PATH`), all members pooled within each window
+    (about 650 days × 50 members per point), so EQM maps onto the realisations'
+    wet-day frequency and extremes, not onto the point product. A reference
+    whose `precip_mm` is the point product is refused without them. The
+    realisations are read whole (0.8 GB in memory); precipitation takes about
+    10 minutes per model (1.7 s per day-of-year window on the author's machine);
   - precipitation uses the wet-day correction (`PRECIP_OCCURRENCE_MM`, 0.1 mm);
   - values outside the calibrated range get a mean delta;
   - corrections are applied to the exact day-of-year of historical, RCP4.5 and
@@ -991,7 +1001,8 @@ Two points to watch:
   - gust is not bias-corrected (CORDEX has no gust);
   - output goes to `CORDEX_BC_DIR`, and every variable records the reference it
     was fitted against (attribute `bc_reference`: Zarr path and the newest
-    modification time of any file in the store);
+    modification time of any file in the store; for precipitation the
+    realisations store and its member count);
   - `--var` updates only the named variables of existing output files, refuses
     to start a new one or to name a variable the inputs lack, and re-applies the
     temperature ordering against the stored members (so it may rewrite a stored
@@ -1025,10 +1036,10 @@ Two points to watch:
 | ICHEC-EC-EARTH | DMI-HIRHAM5 | Gregorian |
 
 - **The projections still use the June 2026 reference.** They were deliberately
-  not re-run on 7 Dec 2026. Before they are, the precipitation truth must change:
-  `precip_mm` in the daily Zarr is now the point product (a median, with too few
-  wet days and no extremes), so EQM must take its target distribution from the
-  pooled realisations within each day-of-year window instead (§7, §15).
+  not re-run on 7 Dec 2026. The code is ready for the re-run since 10 Dec 2026:
+  the precipitation EQM reads the realisations (above). The server needs the
+  7 Dec daily Zarr and the realisations store (~0.8 GB) copied to it, and its
+  `config.py` needs `DELOS_PRECIP_REALISATIONS_PATH` (§15).
 
 ---
 
@@ -1137,8 +1148,8 @@ Open questions:
 - Should CO₂ be held at ~420 ppm or follow the RCP pathways?
 - When, if ever, should the indices be blended?
 
-Next step: the CORDEX rows, once the CORDEX branch is re-run against the
-realisations (§13, §15). `damage_postprocessing_cordex` reads the bias-corrected
+Next step: the CORDEX rows, once the CORDEX branch is re-run on the server
+(its EQM reads the realisations since 10 Dec 2026; §13, §15). `damage_postprocessing_cordex` reads the bias-corrected
 CORDEX precipitation, which is a full series, and needs no change.
 
 ---
@@ -1147,8 +1158,8 @@ CORDEX precipitation, which is a full series, and needs no change.
 
 | Issue | What to do |
 |---|---|
-| **The CORDEX bias correction, its ensemble statistics and the CORDEX damage indices still rest on the June 2026 reference** (§13, §14). They were deliberately not re-run with the 7 Dec reference; the historical damage indices were (8 Dec, §14). | First wire the realisations into the CORDEX EQM (next row); then, on the server, `python -m projections.cordex_extract` (it shares the CERRA patch code that changed on 28 Nov), `python -m projections.cordex_bias_correct`, `python -m projections.ba_postprocessing`; then `impacts.damage_postprocessing_cordex`. Rewrite §13–§14 from the new outputs. |
-| **The CORDEX EQM and the post-processing maps do not read the realisations yet.** `precip_mm` in the daily Zarr is the point product. The historical damage indices read the realisations since 8 Dec 2026. | CORDEX EQM: pool the realisations within each day-of-year window as the target distribution. Post-processing maps of annual precipitation and wet days: from the realisations (the 8 Dec graphisci maps, §14, already are). |
+| **The CORDEX bias correction, its ensemble statistics and the CORDEX damage indices still rest on the June 2026 reference** (§13, §14). They were deliberately not re-run with the 7 Dec reference; the historical damage indices were (8 Dec, §14). The CORDEX EQM reads the realisations since 10 Dec 2026 (§13). | Copy the 7 Dec daily Zarr and the realisations store to the server and add `DELOS_PRECIP_REALISATIONS_PATH` to its `config.py`; then `python -m projections.cordex_extract` (it shares the CERRA patch code that changed on 28 Nov), `python -m projections.cordex_bias_correct`, `python -m projections.ba_postprocessing`; then `impacts.damage_postprocessing_cordex`. Rewrite §13–§14 from the new outputs. |
+| **The post-processing maps do not read the realisations yet.** `precip_mm` in the daily Zarr is the point product. The historical damage indices (8 Dec) and the CORDEX EQM (10 Dec) read the realisations. | Post-processing maps of annual precipitation and wet days: from the realisations (the 8 Dec graphisci maps, §14, already are). |
 | **Realisation extremes near Delos run 15–25 % low** (days > 20 / > 50 mm, Rx1day within 150 km, §12.2), and high network-wide. One tail (ξ, scale) serves the whole domain. | Try a tail fitted on Delos-like stations or with a covariate, scored nested by fold on the §12.2 ratios. |
 | **Gust is only on par with CERRA network-wide** (+0.10 m/s, CI includes 0). LightGBM overpredicted the Sicilian agrometeorological network's gust by ≈ 5 m/s in earlier runs (22 masts, fold 13): GSOD reports a gust only on gusty days, the network every day. | A reporting-regime feature, or Step 2B/2C (§16). |
 | **Wind within 150 km of Delos**: the candidate's L2 mean is worse than the baseline's (+0.12 m/s, 10 stations); the production p50 is on par with CERRA. | Watch in Step 2B/2C. |
@@ -1311,6 +1322,7 @@ support here.
 | 2026-12-05 | Early stopping restricted to the residual models and made the median over three held-out fold sets (5277c23), after single-region stopping cut the precipitation boosters to 7–41 trees. |
 | 2026-12-07 | Full 15-fold runs of the post-fix baseline and of 5277c23 (§12.1–12.2). The user chose 5277c23 for every variable, with tmin/tmax rebuilt, wind and gust p50, and precipitation as the calibrated point product plus 50 realisations (2daaa30). Production rerun with it (§12.3); CORDEX bias correction and damage indices deliberately not re-run. |
 | 2026-12-08 | Historical damage indices read the precipitation realisations (recession and freeze-thaw per member, mean plus members stored) and were regenerated on the 7 Dec reference (§14); graphisci maps of the indices and the reference climate. |
+| 2026-12-10 | The CORDEX precipitation EQM takes its truth from the 50 realisations pooled within each day-of-year window, and refuses a point-product reference without them (§13); one reader for the realisations (`downscaling/realisations_store.py`). The bias correction itself was not run. |
 
 ---
 

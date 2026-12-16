@@ -79,6 +79,18 @@ def write_reference_zarr(path: Path, year0: int, year1: int, n_points: int = 3,
         store.create_dataset(zname, data=data[var].astype("float32"))
 
 
+def write_realisations(path: Path, time_ns: np.ndarray, n_points: int = 3,
+                       n_members: int = 4, wet_fraction: float = 0.3,
+                       seed: int = 7) -> None:
+    """A delos_precip_realisations.zarr-shaped store: "time" and "precip" (time × point × member)."""
+    rng = np.random.default_rng(seed)
+    shape = (len(time_ns), n_points, n_members)
+    precip = np.where(rng.random(shape) < wet_fraction, rng.gamma(0.8, 6.0, shape) + 0.2, 0.0)
+    store = zarr.open(str(path), mode="w")
+    store.create_dataset("time", data=time_ns, dtype="int64")
+    store.create_dataset("precip", data=precip.astype("float32"))
+
+
 @pytest.fixture
 def cordex_inputs(tmp_path):
     """Short raw CORDEX inputs for one Gregorian model, plus a reference Zarr."""
